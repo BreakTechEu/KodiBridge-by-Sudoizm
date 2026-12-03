@@ -1,3 +1,15 @@
+KodiBridge by Sudoizm 2.4.10
+============================
+
+Poprawki i optymalizacje:
+
+- Wznowienie i wycofywanie przerwanej transakcji v2: odzyskiwanie akceptuje już dziennik w stanie „rolled_back”, a wycofanie po przerwaniu operacji („OperationAborted”) przywraca wyłącznie zmienione w niej pola zamiast nadpisywać inne.
+- Bezpieczne operacje na plikach `.nfo` i konfiguracji dla udziałów Windows UNC (`\\serwer\udział`): przywracanie, wycofywanie, naprawa duplikatów i nadawanie KodiBridge ID korzystają ze spójnej warstwy VFS (z automatycznym pominięciem danych logowania w URL-ach `smb://...` w razie potrzeby), utworzenie kopii zapasowej nie nadpisuje już istniejącego `.nfo`, gdy zmiana nazwy kopii się nie powiedzie, tworzenie współdzielonego pliku `system/config.json` fail-closed nie nadpisuje już istniejącej konfiguracji po błędzie odczytu, a tworzenie blokad na UNC używa atomowego `os.mkdir`.
+- Czytanie plików `.nfo` z zachowaniem UTF-8 BOM oraz bezpieczny zapis JSON podczas startu wtyczki (ponawianie `rename` przy chwilowym zablokowaniu pliku na Windows/NAS, zapis z użyciem procesu/UUID i dokładniejsza ochrona przy nieczytelnym `active_kodi_lock.json`).
+- Wzmocnienie strażnika jednej aktywnej sesji Kodi: utrata dzierżawy podczas nadawania KodiBridge ID po skanowaniu albo podczas rozwiązywania konfliktów od razu zatrzymuje dalszą synchronizację, a zapis ustawień sieciowych po stronie `onSettingsChanged` odbywa się tylko przy aktywnej dzierżawie.
+- Mniejszy ruch I/O w sieci i na NAS: usunięto zbędne ponowne ładowanie lokalnego snapshotu w `runtime.py`, zbędne wywołania licznika ID przy budowaniu statusu, ograniczono odświeżanie blokady `assign_ids.lock` w dużych bibliotekach do co 60 sekund, wybiórczo unieważniana jest pamięć podręczna `.nfo` dla zmienionych plików po skanowaniu oraz prawidłowo ogłaszana jest zmiana epochy KodiBridge ID po nadaniu nowych ID (także z `default.py` i przy wykorzystaniu zebranej listy pozycji).
+- Poprawki interfejsu i tłumaczeń: serializacja zamykania okna postępu, brak zbędnych komunikatów przy „Rozwiąż konflikty”, poprawny odczyt wersji w `default.py` oraz kompletne polskie i angielskie komunikaty raportów i ścieżek seriali/sezonów (usunięte resztki nieprzetłumaczonych napisów).
+
 KodiBridge by Sudoizm 2.4.9
 ===========================
 
