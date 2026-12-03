@@ -26,6 +26,14 @@ from .schema import validate_snapshot
 logger = logging.getLogger(__name__)
 
 
+def _tr(string_id, *args, **kwargs):
+    try:
+        from resources.lib.sudosync_i18n import tr
+    except ImportError:
+        from sudosync_i18n import tr
+    return tr(string_id, *args, **kwargs)
+
+
 class SnapshotBuildError(ValueError):
     """Kodi records could not be converted into a safe snapshot.
 
@@ -593,7 +601,7 @@ def item_place(item):
     show = str(item.get("showtitle") or "").strip()
     if show:
         try:
-            return "{}, sezon {}".format(show, int(item.get("season")))
+            return _tr(32810, show, int(item.get("season")))
         except (TypeError, ValueError):
             return show
     title = str(item.get("title") or item.get("label") or "").strip()

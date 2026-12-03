@@ -37,6 +37,7 @@ from resources.lib.sudosync_core import (
     log,
     mask_vfs_credentials,
     preview_sudosync_ids,
+    publish_kodibridge_id_change,
     maybe_check_github_update_daily,
     read_shared_config,
     record_kodibridge_id_coverage,
@@ -50,6 +51,7 @@ from resources.lib.sudosync_core import (
 # Last system/config.json read by the service loop; the sync engine reads the
 # KodiBridge IDs renumbered by the duplicate repair from it.
 _SHARED_VIEW = {"data": None}
+_HAS_ACTIVE_LEASE = {"held": False}
 
 
 def _drop_nfo_identifier_cache(v2_runtime, reason):
@@ -127,12 +129,18 @@ class SudoSyncMonitor(_MonitorBase):
 
     def onSettingsChanged(self):
         self._note_id_mode()
+        if not _HAS_ACTIVE_LEASE["held"]:
+            return
         try:
             from resources.lib.sudosync_core import addon_settings
             from resources.lib.sudosync_bootstrap import read_sudosync_cfg, write_sudosync_cfg
-            
+
             settings = addon_settings()
-            base = settings["base_path"]
+            base = (settings.get("base_path") or "").strip()
+            if not base:
+                return
+            if not base.endswith("/"):
+                base += "/"
             status, cfg = read_sudosync_cfg(base)
             if status == "VALID":
                 net = cfg.get("network_settings", {})
@@ -782,6 +790,7 @@ def _execute_integrated_live_cycle(
     suppress_local_changes,
     collect_local,
     receiver_notification_delay_ms=0,
+    show_progress=True,
 ):
     """Run one LIVE sync cycle with the v2 engine (the only synchronization engine).
 
@@ -791,7 +800,7 @@ def _execute_integrated_live_cycle(
     try:
         result = _run_live_cycle(
             v2_runtime, monitor, show_notification, suppress_local_changes,
-            collect_local, receiver_notification_delay_ms,
+            collect_local, receiver_notification_delay_ms, show_progress=show_progress,
         )
         activity.record_error(result.get("error") or result.get("blocked"))
         return result
@@ -806,6 +815,7 @@ def _run_live_cycle(
     suppress_local_changes,
     collect_local,
     receiver_notification_delay_ms=0,
+    show_progress=True,
 ):
     if v2_runtime is None:
         log("V2 runtime unavailable; LIVE sync cycle skipped.", xbmc.LOGERROR)
@@ -823,7 +833,7 @@ def _run_live_cycle(
         except Exception as exc:
             log("V2 NFO cache invalidation failed: {}".format(exc), xbmc.LOGWARNING)
     try:
-        with activity.progress(32801, _cycle_abort(monitor), delay=2) as check:
+        with activity.progress(32801, _cycle_abort(monitor), delay=2, show_dialog=show_progress) as check:
             v2_result = v2_runtime.sync_cycle(
                 abort_requested=check,
                 suppress_local_changes=suppress_local_changes,
@@ -923,6 +933,7 @@ def _run_service_loop():
         log("Bootstrap konfiguracji zatrzymany. Zatrzymuje serwis.")
         return
 
+    _HAS_ACTIVE_LEASE["held"] = True
     settings = addon_settings()
     base_for_lease = settings.get("base_path", "")
     conflict_check = None
@@ -1070,6 +1081,7 @@ def _run_service_loop():
                     lease_ok = refresh_network_active_kodi_lease(base_for_lease, now_epoch=now)
                     last_lease_refresh = now
                     if not lease_ok:
+                        _HAS_ACTIVE_LEASE["held"] = False
                         log(
                             "Wykryto inne aktywne Kodi w sieci lub nowszą wymaganą wersję wtyczki — utrata dzierżawy. Zatrzymuję usługę.",
                             xbmc.LOGWARNING,
@@ -1149,13 +1161,26 @@ def _run_service_loop():
                         _ASSIGN_AFTER_SCAN["pending"] = False
                     else:
                         monitor.scan_assign_pending = False
+                        lease_lost_in_assign = [False]
                         try:
                             lease_base = base_for_lease
+
+                            def _assign_keep_alive():
+                                ok = refresh_network_active_kodi_lease(lease_base)
+                                if ok is False:
+                                    lease_lost_in_assign[0] = True
+                                return ok
+
                             assign_res = _assign_ids_after_scan(
                                 settings.get("base_path"), monitor.abortRequested,
-                                keep_alive=lambda: refresh_network_active_kodi_lease(lease_base),
+                                keep_alive=_assign_keep_alive,
                                 v2_runtime=v2_runtime, monitor=monitor,
                             )
+                            if lease_lost_in_assign[0]:
+                                _HAS_ACTIVE_LEASE["held"] = False
+                                last_lease_refresh = 0.0
+                                _ASSIGN_AFTER_SCAN["pending"] = False
+                                continue
                             if assign_res == 0:
                                 # Lock busy (another process/device is assigning IDs).
                                 # Re-arm debounce to retry shortly.
@@ -1169,10 +1194,18 @@ def _run_service_loop():
                                     new_ids = assign_res
 
                                 if new_ids > 0:
+                                    try:
+                                        publish_kodibridge_id_change(settings.get("base_path"))
+                                    except Exception as exc:
+                                        log("Cannot announce new KodiBridge IDs: {}".format(exc), xbmc.LOGWARNING)
                                     if v2_runtime is not None:
                                         try:
                                             kodi_adapter = getattr(getattr(v2_runtime, "sync_engine", None), "_kodi", None)
-                                            if hasattr(kodi_adapter, "clear_nfo_cache"):
+                                            assigned_files = assign_res.get("assigned_files") if isinstance(assign_res, dict) else None
+                                            if assigned_files and hasattr(kodi_adapter, "invalidate_nfo_cache_paths"):
+                                                kodi_adapter.invalidate_nfo_cache_paths(assigned_files)
+                                                monitor.scan_nfo_stale = False
+                                            elif hasattr(kodi_adapter, "clear_nfo_cache"):
                                                 kodi_adapter.clear_nfo_cache()
                                                 monitor.scan_nfo_stale = False
                                             with activity.progress(32802, monitor.abortRequested) as check:
@@ -1260,6 +1293,7 @@ def _run_service_loop():
                             suppress_local_changes=suppress,
                             collect_local=collect_local,
                             receiver_notification_delay_ms=0,
+                            show_progress=not report_no_conflicts,
                         )
                         last_live_poll = time.time()
                         retry_delay = _live_retry_delay_seconds(result, live_poll)
@@ -1294,15 +1328,26 @@ def _run_service_loop():
                     if pending_conflicts and v2_runtime is not None and not _library_busy(monitor) and not _is_playing_video():
                         to_ask, pending_conflicts = pending_conflicts, []
                         lease_path = base_for_lease
+                        lease_lost_in_conflicts = [False]
+
+                        def _conflict_keep_alive():
+                            ok = refresh_network_active_kodi_lease(lease_path)
+                            if ok is False:
+                                lease_lost_in_conflicts[0] = True
+                            return ok
+
                         if prompt_and_resolve(
                             v2_runtime, to_ask, conflict_dismissed, local_client_id,
                             is_busy=lambda: _is_playing_video() or _library_busy(monitor),
                             abort_requested=monitor.abortRequested,
-                            keep_alive=lambda: refresh_network_active_kodi_lease(lease_path),
+                            keep_alive=_conflict_keep_alive,
                             failures=conflict_failures,
                         ):
                             # Apply/publish the rest of the state right away.
                             last_live_poll = 0.0
+                        if lease_lost_in_conflicts[0]:
+                            _HAS_ACTIVE_LEASE["held"] = False
+                            last_lease_refresh = 0.0
                 else:
                     periodic_due = (now - last_snapshot) >= snapshot_interval
                     dirty_due = monitor.dirty and monitor.dirty_since and (now - monitor.dirty_since) >= 20 and (now - last_snapshot) >= 60
@@ -1347,6 +1392,7 @@ def _run_service_loop():
             if monitor.waitForAbort(2):
                 break
     finally:
+        _HAS_ACTIVE_LEASE["held"] = False
         # The background progress bar of a pending conflict check belongs to
         # this process; close it when the service stops for any reason.
         try:

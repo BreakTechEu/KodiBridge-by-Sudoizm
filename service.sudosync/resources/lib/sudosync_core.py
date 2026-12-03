@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -135,6 +136,41 @@ def _vfs_rmdir(path):
     if stripped != path:
         return bool(xbmcvfs.rmdir(stripped))
     return False
+
+
+def _vfs_rename(src, dst):
+    unc_src = _core_win_unc(src)
+    unc_dst = _core_win_unc(dst)
+    if unc_src is not None and unc_dst is not None:
+        if os.path.exists(unc_dst):
+            return False
+        for attempt in range(3):
+            try:
+                os.rename(unc_src, unc_dst)
+                return True
+            except OSError:
+                if attempt < 2 and os.path.exists(unc_src) and not os.path.exists(unc_dst):
+                    xbmc.sleep(150 * (attempt + 1))
+                    continue
+                return False
+    if xbmcvfs.rename(src, dst):
+        return True
+    s_clean = mask_vfs_credentials(src)
+    d_clean = mask_vfs_credentials(dst)
+    if s_clean != src or d_clean != dst:
+        return bool(xbmcvfs.rename(s_clean, d_clean))
+    return False
+
+
+def _vfs_mkdir_atomic(path):
+    unc = _core_win_unc(path)
+    if unc is not None:
+        try:
+            os.mkdir(unc)
+            return True
+        except OSError:
+            return False
+    return not _vfs_exists(path) and _vfs_mkdirs(path)
 
 
 def _vfs_listdir(path):
@@ -280,11 +316,19 @@ def _read_local_json(path):
 
 
 def _write_local_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=False)
-        handle.write("\n")
-    os.replace(tmp, path)
+    tmp = "{}.{}.{}.tmp".format(path, os.getpid(), uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=False)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
 
 
 def get_or_create_client_id():
@@ -434,7 +478,7 @@ def update_shared_config(mutator_func, base_path=None):
     locked = False
     start = datetime.now(timezone.utc).timestamp()
     while True:
-        if not _vfs_exists(lock_dir) and _vfs_mkdirs(lock_dir):
+        if _vfs_mkdir_atomic(lock_dir):
             # Direct (non-rotating) write: rename on SMB can fail and the lock file is disposable.
             try:
                 if _vfs_exists(lock_info_path):
@@ -470,13 +514,14 @@ def update_shared_config(mutator_func, base_path=None):
 
     try:
         data = None
-        if _vfs_exists(path):
+        if _vfs_exists(path) or _vfs_exists(path + ".bak"):
             try:
                 data = _read_vfs_json(path)
-            except Exception:
-                pass
-                
-        if not isinstance(data, dict):
+            except Exception as exc:
+                raise IOError(tr(32301, exc))
+            if not isinstance(data, dict):
+                raise IOError(tr(32301, tr(32300)))
+        else:
             data = {
                 "format": "SudoSync shared config",
                 "schema_version": 1,
@@ -571,14 +616,14 @@ def _copy_limited(src, dst, limit=MAX_ZIP_ARCHIVE_BYTES, chunk=64 * 1024):
             return total
         total += len(block)
         if total > limit:
-            raise IOError("Pakiet ZIP przekracza limit {} MB.".format(limit // (1024 * 1024)))
+            raise IOError(tr(32377, limit // (1024 * 1024)))
         dst.write(block)
 
 
 def _check_archive_size(path):
     size = os.path.getsize(path)
     if size > MAX_ZIP_ARCHIVE_BYTES:
-        raise ValueError("Pakiet ZIP przekracza limit {} MB.".format(MAX_ZIP_ARCHIVE_BYTES // (1024 * 1024)))
+        raise ValueError(tr(32377, MAX_ZIP_ARCHIVE_BYTES // (1024 * 1024)))
     return size
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -887,7 +932,7 @@ def _fetch_expected_sha256(info, filename, timeout):
     sha_url = str(info.get("sha256_url") or "").strip()
     if sha_url:
         if not sha_url.lower().startswith("https://"):
-            raise ValueError("Niedozwolony adres pliku sumy kontrolnej (wymagany HTTPS): {}".format(sha_url))
+            raise ValueError(tr(32378, sha_url))
         req = urllib.request.Request(
             sha_url,
             headers={"User-Agent": "SudoSync-Kodi-Addon/{}".format(info.get("current_version") or "2.0.0")},
@@ -923,7 +968,7 @@ def install_github_update(update_info=None, show_dialogs=True, timeout=30):
     download_url = str(info.get("download_url") or "").strip()
     filename = os.path.basename(str(info.get("filename") or "service.sudosync-update.zip"))
     if not download_url.lower().startswith("https://"):
-        raise ValueError("Niedozwolony adres pobierania aktualizacji (wymagany HTTPS): {}".format(download_url))
+        raise ValueError(tr(32379, download_url))
 
     expected_sha256 = _fetch_expected_sha256(info, filename, timeout)
 
@@ -984,7 +1029,7 @@ def install_update_from_zip_path(zip_path, allow_same_or_older=False, show_dialo
         except Exception:
             remote_size = None
         if isinstance(remote_size, int) and not isinstance(remote_size, bool) and remote_size > MAX_ZIP_ARCHIVE_BYTES:
-            raise ValueError("Pakiet ZIP przekracza limit {} MB.".format(MAX_ZIP_ARCHIVE_BYTES // (1024 * 1024)))
+            raise ValueError(tr(32377, MAX_ZIP_ARCHIVE_BYTES // (1024 * 1024)))
         _copy_vfs_to_local(zip_path, local_zip)
     try:
         _check_archive_size(local_zip)
@@ -1564,11 +1609,6 @@ def update_local_status_from_v2(v2_result=None, published_snapshot=None, candida
         if error:
             status["last_live_error"] = mask_vfs_credentials(str(error))
 
-        try:
-            status["sudosync_id_last_number"] = get_network_sudosync_id_last_number(settings.get("base_path"))
-        except Exception:
-            pass
-
         for key in OBSOLETE_V1_STATUS_KEYS:
             status.pop(key, None)
 
@@ -1588,7 +1628,7 @@ def _read_vfs_all(path, chunk_size=1024 * 1024, max_size=50*1024*1024):
         with open(unc, "rb") as f:
             data = f.read(max_size + 1)
         if len(data) > max_size:
-            raise ValueError("Plik przekracza limit rozmiaru: {}".format(path))
+            raise ValueError(tr(32380, path))
         return data
     f = xbmcvfs.File(path)
     parts = []
@@ -1604,7 +1644,7 @@ def _read_vfs_all(path, chunk_size=1024 * 1024, max_size=50*1024*1024):
                 chunk = str(chunk).encode("utf-8", errors="replace")
             total_size += len(chunk)
             if total_size > max_size:
-                raise ValueError("Plik przekracza limit rozmiaru: {}".format(path))
+                raise ValueError(tr(32380, path))
             parts.append(chunk)
             if len(chunk) < chunk_size:
                 break
@@ -2082,33 +2122,35 @@ def _verify_created_nfo_unmodified(entry, raw_bytes):
 
 def _safe_restore_modified_nfo(bak_path, target_path):
     """Restore bak_path to target_path safely, protecting target_path from data loss."""
+    unc_bak = _core_win_unc(bak_path)
+    unc_target = _core_win_unc(target_path)
     try:
-        os.replace(bak_path, target_path)
+        os.replace(unc_bak or bak_path, unc_target or target_path)
         return True
     except (OSError, IOError, ValueError):
         pass
 
     tmp_safety = target_path + ".rollback_tmp"
-    if xbmcvfs.exists(tmp_safety):
-        xbmcvfs.delete(tmp_safety)
+    if _vfs_exists(tmp_safety):
+        _vfs_delete(tmp_safety)
 
-    had_target = xbmcvfs.exists(target_path)
+    had_target = _vfs_exists(target_path)
     moved_to_safety = False
     if had_target:
-        moved_to_safety = xbmcvfs.rename(target_path, tmp_safety)
+        moved_to_safety = _vfs_rename(target_path, tmp_safety)
         if not moved_to_safety:
             raise IOError(tr(32337, target_path))
 
     try:
-        success = xbmcvfs.rename(bak_path, target_path)
+        success = _vfs_rename(bak_path, target_path)
         if not success:
             raise IOError(tr(32338))
-        if moved_to_safety and xbmcvfs.exists(tmp_safety):
-            xbmcvfs.delete(tmp_safety)
+        if moved_to_safety and _vfs_exists(tmp_safety):
+            _vfs_delete(tmp_safety)
         return True
     except Exception as exc:
-        if moved_to_safety and xbmcvfs.exists(tmp_safety):
-            xbmcvfs.rename(tmp_safety, target_path)
+        if moved_to_safety and _vfs_exists(tmp_safety):
+            _vfs_rename(tmp_safety, target_path)
         raise exc
 
 
@@ -2171,11 +2213,11 @@ def rollback_sudosync_ids(manifest_path=None):
         state = entry.get("state")
         if state in ("pending", "failed") and bak_path:
             # Repair interrupted between its steps (see repair_duplicate_sudosync_ids).
-            target_exists = xbmcvfs.exists(best_path)
-            backup_exists = xbmcvfs.exists(bak_path)
+            target_exists = _vfs_exists(best_path)
+            backup_exists = _vfs_exists(bak_path)
             if not target_exists and backup_exists:
                 try:
-                    if not xbmcvfs.rename(bak_path, best_path):
+                    if not _vfs_rename(bak_path, best_path):
                         raise IOError("rename failed")
                     rollbacks += 1
                     restored += 1
@@ -2192,7 +2234,7 @@ def rollback_sudosync_ids(manifest_path=None):
                 continue
 
         if is_created:
-            if not xbmcvfs.exists(best_path):
+            if not _vfs_exists(best_path):
                 errors += 1
                 _record_error(best_path, "missing_created_file", tr(32344))
                 continue
@@ -2211,7 +2253,7 @@ def rollback_sudosync_ids(manifest_path=None):
                 _record_error(best_path, reason, msg)
                 continue
 
-            if xbmcvfs.delete(best_path):
+            if _vfs_delete(best_path):
                 rollbacks += 1
                 deleted += 1
                 _mark_done(entry)
@@ -2219,9 +2261,9 @@ def rollback_sudosync_ids(manifest_path=None):
                 errors += 1
                 _record_error(best_path, "delete_failed", tr(32346))
         else:
-            if not bak_path or not xbmcvfs.exists(bak_path):
+            if not bak_path or not _vfs_exists(bak_path):
                 original_hash = entry.get("original_sha256")
-                if original_hash and xbmcvfs.exists(best_path):
+                if original_hash and _vfs_exists(best_path):
                     try:
                         current_hash = hashlib.sha256(_bytes_of(_read_vfs_all(best_path))).hexdigest()
                     except Exception:
@@ -2239,7 +2281,7 @@ def rollback_sudosync_ids(manifest_path=None):
                 )
                 continue
 
-            if not xbmcvfs.exists(best_path):
+            if not _vfs_exists(best_path):
                 errors += 1
                 _record_error(
                     best_path,
@@ -2714,7 +2756,7 @@ def repair_duplicate_sudosync_ids(progress_callback=None, is_canceled=None, base
             # Never overwrite an earlier backup (an earlier repair or assignment).
             candidate = best_path + REPAIR_BACKUP_SUFFIX
             serial = 0
-            while xbmcvfs.exists(candidate):
+            while _vfs_exists(candidate):
                 serial += 1
                 suffix = stamp if serial == 1 else "{}-{}".format(stamp, serial)
                 candidate = "{}.repair-{}.bak".format(best_path, suffix)
@@ -2726,6 +2768,7 @@ def repair_duplicate_sudosync_ids(progress_callback=None, is_canceled=None, base
         total = sum(len(group["files"]) - 1 for group in groups)
         done = 0
         stop = False
+        last_lock_touch = time.monotonic()
         for group in groups:
             if stop:
                 break
@@ -2759,10 +2802,13 @@ def repair_duplicate_sudosync_ids(progress_callback=None, is_canceled=None, base
                     progress_callback(done, total, label)
                 old_id = entry["sudosync_id"]
                 best_path, _ids, _text = _find_best_nfo(entry["file"], entry["type"])
-                if not best_path or not xbmcvfs.exists(best_path):
+                if not best_path or not _vfs_exists(best_path):
                     _error(entry, label, tr(32375))
                     continue
-                _touch_assign_ids_lock(base)
+                now_mono = time.monotonic()
+                if now_mono - last_lock_touch >= ASSIGN_IDS_LOCK_TOUCH_INTERVAL:
+                    _touch_assign_ids_lock(base)
+                    last_lock_touch = now_mono
                 try:
                     raw = _read_vfs_all(best_path)
                     raw = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw or b"")
@@ -2809,10 +2855,10 @@ def repair_duplicate_sudosync_ids(progress_callback=None, is_canceled=None, base
                     if current != raw:
                         failure = tr(32358)
                     else:
-                        moved_original = bool(xbmcvfs.rename(best_path, bak_path))
+                        moved_original = bool(_vfs_rename(best_path, bak_path))
                         if not moved_original:
                             failure = tr(32359)
-                        elif xbmcvfs.rename(new_path, best_path):
+                        elif _vfs_rename(new_path, best_path):
                             changed = True
                         else:
                             failure = tr(32360)
@@ -2820,17 +2866,17 @@ def repair_duplicate_sudosync_ids(progress_callback=None, is_canceled=None, base
                     failure = tr(32361, exc)
                 if not changed:
                     try:
-                        if moved_original and not xbmcvfs.exists(best_path):
-                            xbmcvfs.rename(bak_path, best_path)
-                        if xbmcvfs.exists(new_path):
-                            xbmcvfs.delete(new_path)
+                        if moved_original and not _vfs_exists(best_path):
+                            _vfs_rename(bak_path, best_path)
+                        if _vfs_exists(new_path):
+                            _vfs_delete(new_path)
                     except Exception as exc:
                         failure += tr(32362, exc, bak_path)
-                    if xbmcvfs.exists(best_path):
+                    if _vfs_exists(best_path):
                         manifest["modified"].remove(record)
                     else:
                         record["state"] = "failed"
-                    _error(entry, label, "{} (numer {} pozostaje niewykorzystany)".format(failure, new_id))
+                    _error(entry, label, tr(32381, failure, new_id))
                     _write_manifest()
                     continue
 
@@ -2915,7 +2961,7 @@ def preview_sudosync_ids(progress_callback=None, is_canceled=None, collect_progr
             return False
         if not best_path:
             return False
-        if xbmcvfs.exists(best_path):
+        if _vfs_exists(best_path):
             try:
                 raw = _read_vfs_all(best_path)
                 if not raw:
@@ -2970,13 +3016,14 @@ def _remove_assign_ids_lock_file(path):
     except Exception:
         pass
     try:
-        if xbmcvfs.exists(path):
-            xbmcvfs.delete(path)
+        if _vfs_exists(path):
+            _vfs_delete(path)
     except Exception:
         pass
 
 
 ASSIGN_IDS_LOCK_TTL_SECONDS = 1800.0
+ASSIGN_IDS_LOCK_TOUCH_INTERVAL = 60.0
 
 
 def _local_assign_lock_is_live(data, now):
@@ -3032,7 +3079,7 @@ def is_assign_ids_lock_busy(base_path=None):
         base = str(base or "").strip()
         if base:
             nas_lock = _assign_ids_nas_lock_path(base)
-            if xbmcvfs.exists(nas_lock):
+            if _vfs_exists(nas_lock):
                 return _nas_assign_lock_is_foreign(_read_vfs_json(nas_lock), now, get_or_create_client_id())
     except Exception:
         pass
@@ -3111,7 +3158,7 @@ def _acquire_assign_ids_lock(base_path=None, auto_mode=False, s=None):
     if base:
         nas_lock = _assign_ids_nas_lock_path(base)
         try:
-            if xbmcvfs.exists(nas_lock):
+            if _vfs_exists(nas_lock):
                 nas_data = _read_vfs_json(nas_lock)
                 if _nas_assign_lock_is_foreign(nas_data, now, client_id):
                     # Another Kodi is assigning IDs: give up the local lock
@@ -3122,7 +3169,7 @@ def _acquire_assign_ids_lock(base_path=None, auto_mode=False, s=None):
                     log("Znaleziono osieroconą blokadę NAS assign_ids.lock (starsza niż 1800 s albo własna "
                         "po przerwanej pracy Kodi). Usuwanie...", xbmc.LOGWARNING)
                     try:
-                        xbmcvfs.delete(nas_lock)
+                        _vfs_delete(nas_lock)
                     except Exception:
                         pass
             _write_vfs_json(nas_lock, lock_payload)
@@ -3159,10 +3206,10 @@ def _release_assign_ids_lock(base_path=None, s=None, release_nas=True):
     if base and release_nas:
         nas_lock = _assign_ids_nas_lock_path(base)
         try:
-            if xbmcvfs.exists(nas_lock):
+            if _vfs_exists(nas_lock):
                 now = datetime.now(timezone.utc).timestamp()
                 if not _nas_assign_lock_is_foreign(_read_vfs_json(nas_lock), now, get_or_create_client_id()):
-                    xbmcvfs.delete(nas_lock)
+                    _vfs_delete(nas_lock)
         except Exception:
             pass
 
@@ -3190,7 +3237,7 @@ def _touch_assign_ids_lock(base_path=None, s=None):
         base_norm = base.rstrip("/") + "/"
         nas_lock = _join_vfs(base_norm, "system").rstrip("/") + "/assign_ids.lock"
         try:
-            if xbmcvfs.exists(nas_lock):
+            if _vfs_exists(nas_lock):
                 nas_data = _read_vfs_json(nas_lock)
                 if isinstance(nas_data, dict) and nas_data.get("locked"):
                     nas_data["timestamp"] = now
@@ -3298,7 +3345,7 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                     continue
                 best_path, nfo_ids, _ = _find_best_nfo(file_path, kind)
                 found_ids = nfo_ids if isinstance(nfo_ids, dict) and _has_sudosync_id(nfo_ids) else {}
-                if not found_ids and best_path and xbmcvfs.exists(best_path):
+                if not found_ids and best_path and _vfs_exists(best_path):
                     try:
                         raw_existing = _read_vfs_all(best_path)
                         has_sudosync, parsed_ids = _nfo_raw_has_sudosync_id(raw_existing, kind)
@@ -3356,9 +3403,11 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                     pass
 
         _write_manifest()
+        last_lock_touch = time.monotonic()
+        assigned_files = []
 
         def _process_item(item, kind):
-            nonlocal last_number
+            nonlocal last_number, last_lock_touch
             ids = item.get("ids") if isinstance(item.get("ids"), dict) else {}
             if _has_sudosync_id(ids):
                 return False, False
@@ -3374,9 +3423,12 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
 
             import xml.sax.saxutils
 
-            _touch_assign_ids_lock(settings.get("base_path"))
+            now_mono = time.monotonic()
+            if now_mono - last_lock_touch >= ASSIGN_IDS_LOCK_TOUCH_INTERVAL:
+                _touch_assign_ids_lock(base)
+                last_lock_touch = now_mono
 
-            if xbmcvfs.exists(best_path):
+            if _vfs_exists(best_path):
                 try:
                     raw = _read_vfs_all(best_path)
                     if not raw:
@@ -3423,27 +3475,32 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                     new_path = best_path + ".new"
 
                     _write_vfs_bytes(new_path, new_raw)
-                    if xbmcvfs.exists(bak_path):
-                        xbmcvfs.delete(bak_path)
+                    if _vfs_exists(bak_path):
+                        _vfs_delete(bak_path)
 
-                    success_bak = xbmcvfs.rename(best_path, bak_path)
-                    success_new = xbmcvfs.rename(new_path, best_path)
+                    success_bak = _vfs_rename(best_path, bak_path)
+                    if not success_bak:
+                        log("Nie udało się przenieść istniejącego .nfo do kopii zapasowej: {}".format(
+                            mask_vfs_credentials(best_path)), xbmc.LOGWARNING)
+                        if _vfs_exists(new_path):
+                            _vfs_delete(new_path)
+                        return False, False
+
+                    success_new = _vfs_rename(new_path, best_path)
 
                     if not success_new:
-                        restored = True
-                        if success_bak:
-                            restored = bool(xbmcvfs.rename(bak_path, best_path))
+                        restored = bool(_vfs_rename(bak_path, best_path))
                         if not restored:
                             # Keep the .new file as well: together with .bak it
                             # holds everything needed to put the .nfo back by hand.
                             log("Nie udało się podmienić ani przywrócić pliku .nfo: {} — oryginał został w {}".format(
                                 mask_vfs_credentials(best_path), mask_vfs_credentials(bak_path)), xbmc.LOGERROR)
-                        elif xbmcvfs.exists(new_path):
-                            xbmcvfs.delete(new_path)
+                        elif _vfs_exists(new_path):
+                            _vfs_delete(new_path)
                         return False, False
 
-                    if xbmcvfs.exists(new_path):
-                        xbmcvfs.delete(new_path)
+                    if _vfs_exists(new_path):
+                        _vfs_delete(new_path)
 
                     item.setdefault("ids", {})["sudosync"] = full_id
                     _refresh_item(item, kind)
@@ -3466,7 +3523,7 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                     return False, False
             else:
                 full_id = new_kodibridge_id()
-                raw_title = item.get("title") or item.get("originaltitle") or "Nieznany"
+                raw_title = item.get("title") or item.get("originaltitle") or tr(32382)
                 xml_content = _build_created_nfo_xml(kind, raw_title, full_id)
                 xml_bytes = xml_content.encode("utf-8")
                 try:
@@ -3511,6 +3568,8 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
             success, fatal = _process_item(m, "movie")
             if success:
                 modified_movies += 1
+                if m.get("file"):
+                    assigned_files.append(m["file"])
             processed += 1
             if progress_callback and not silent:
                 progress_callback(processed, total_items, m.get("title") or m.get("originaltitle") or "")
@@ -3527,6 +3586,8 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                 success, fatal = _process_item(e, "episode")
                 if success:
                     modified_episodes += 1
+                    if e.get("file"):
+                        assigned_files.append(e["file"])
                 processed += 1
                 if progress_callback and not silent:
                     progress_callback(processed, total_items, e.get("title") or e.get("originaltitle") or "")
@@ -3567,6 +3628,7 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
             "manifest_path": manifest_path,
             "cancelled": aborted,
             "fatal_error": fatal_errors[0] if fatal_errors else "",
+            "assigned_files": assigned_files,
         }
     finally:
         _release_assign_ids_lock(base_path=base)

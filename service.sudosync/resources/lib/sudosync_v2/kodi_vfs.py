@@ -144,15 +144,19 @@ class KodiVFSMetadataReader(object):
             except Exception as exc:
                 raise KodiVFSBackendError("Cannot read metadata {}: {}".format(path, exc))
         else:
+            target_path = path
             try:
                 stripped = _strip_vfs_credentials(path)
-                if not self._vfs.exists(path) and (stripped == path or not self._vfs.exists(stripped)):
-                    return None
+                if not self._vfs.exists(path):
+                    if stripped != path and self._vfs.exists(stripped):
+                        target_path = stripped
+                    else:
+                        return None
             except Exception:
                 pass
             handle = None
             try:
-                handle = self._vfs.File(path, "r")
+                handle = self._vfs.File(target_path, "r")
                 data = handle.read(max_bytes + 1)
             except Exception as exc:
                 raise KodiVFSBackendError("Cannot read metadata {}: {}".format(path, exc))
@@ -173,6 +177,8 @@ class KodiVFSMetadataReader(object):
             raise KodiVFSBackendError("Kodi VFS returned invalid metadata for " + path)
         if len(data.encode("utf-8")) > max_bytes:
             raise KodiVFSBackendError("Metadata file exceeds configured size limit: " + path)
+        if data.startswith("\ufeff"):
+            data = data.lstrip("\ufeff")
         return data
 
 
@@ -223,18 +229,27 @@ class KodiVFSBackend(object):
             except Exception as exc:
                 raise KodiVFSBackendError("Cannot read {}: {}".format(path, exc))
         else:
-            handle = None
-            try:
-                handle = self._vfs.File(path, "r")
-                data = handle.read(self._max_bytes + 1)
-            except Exception as exc:
-                raise KodiVFSBackendError("Cannot read {}: {}".format(path, exc))
-            finally:
-                if handle is not None:
-                    try:
-                        handle.close()
-                    except Exception:
-                        pass
+            stripped = _strip_vfs_credentials(path)
+            target_paths = (path, stripped) if stripped != path else (path,)
+            last_exc = None
+            data = None
+            for candidate in target_paths:
+                handle = None
+                try:
+                    handle = self._vfs.File(candidate, "r")
+                    data = handle.read(self._max_bytes + 1)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                finally:
+                    if handle is not None:
+                        try:
+                            handle.close()
+                        except Exception:
+                            pass
+            if last_exc is not None:
+                raise KodiVFSBackendError("Cannot read {}: {}".format(path, last_exc))
         if isinstance(data, bytes):
             if len(data) > self._max_bytes:
                 raise KodiVFSBackendError("File exceeds configured size limit: " + path)

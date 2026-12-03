@@ -102,7 +102,7 @@ class RecoveryRunner(object):
                 raise TransactionError("recovery item {} has an invalid strong identity".format(index))
             if not item["changes"] or not set(item["changes"]).issubset(SYNC_FIELDS):
                 raise TransactionError("recovery item {} has unsupported changes".format(index))
-            if item.get("status") not in ("pending", "applying", "verified", "superseded"):
+            if item.get("status") not in ("pending", "applying", "verified", "superseded", "rolled_back"):
                 raise TransactionError("recovery item {} has unsupported status".format(index))
         return journal
 

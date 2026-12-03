@@ -226,6 +226,38 @@ class KodiJsonRpcAdapter(object):
                 except Exception:
                     pass
 
+    @staticmethod
+    def _cache_path_stem(path):
+        clean = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@", r"\1", str(path or "").strip())
+        clean = clean.replace("\\", "/").casefold()
+        if "." in clean.rsplit("/", 1)[-1]:
+            return clean.rsplit(".", 1)[0]
+        return clean
+
+    def invalidate_nfo_cache_paths(self, media_paths):
+        """Drop cached NFO identifiers only for the specified media or .nfo paths."""
+        targets = set()
+        for p in media_paths or ():
+            if isinstance(p, str) and p.strip():
+                clean = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@", r"\1", p.strip()).replace("\\", "/").casefold()
+                targets.add(clean)
+                targets.add(self._cache_path_stem(p))
+        if not targets:
+            return 0
+        to_delete = [
+            k for k in self._nfo_id_cache
+            if isinstance(k, tuple) and len(k) >= 2 and (
+                re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@", r"\1", str(k[1] or "").strip()).replace("\\", "/").casefold() in targets
+                or self._cache_path_stem(k[1]) in targets
+            )
+        ]
+        for k in to_delete:
+            del self._nfo_id_cache[k]
+        if to_delete:
+            self._dirty_cache = True
+            self._save_persistent_cache()
+        return len(to_delete)
+
     def _load_persistent_cache(self):
         if not self._cache_path:
             return
@@ -348,6 +380,8 @@ class KodiJsonRpcAdapter(object):
         elif isinstance(raw, str):
             if len(raw.encode("utf-8")) > self._max_nfo_bytes:
                 raise NfoSizeLimitError("Metadata file exceeds configured size limit: " + path)
+            if raw.startswith("\ufeff"):
+                raw = raw.lstrip("\ufeff")
         else:
             raise ValueError("Metadata reader returned an invalid value for " + path)
         if has_xml_dtd(raw):
@@ -418,9 +452,14 @@ class KodiJsonRpcAdapter(object):
             return {}
         cache_key = (media_type, media_path, season, episode) if isinstance(media_path, str) and media_path else None
         if cache_key is not None and cache_key not in self._nfo_id_cache and isinstance(media_path, str) and "." in media_path:
-            stem_key = (media_type, media_path.rsplit(".", 1)[0], season, episode)
+            stem = media_path.rsplit(".", 1)[0]
+            stem_key = (media_type, stem, season, episode)
             if stem_key in self._nfo_id_cache:
                 self._nfo_id_cache[cache_key] = self._nfo_id_cache[stem_key]
+            elif season is not None or episode is not None:
+                unqualified_key = (media_type, stem, None, None)
+                if unqualified_key in self._nfo_id_cache:
+                    self._nfo_id_cache[cache_key] = self._nfo_id_cache[unqualified_key]
         if cache_key is not None and cache_key in self._nfo_id_cache:
             entry = self._nfo_id_cache[cache_key]
             if isinstance(entry, tuple):

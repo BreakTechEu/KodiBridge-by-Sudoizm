@@ -1261,6 +1261,10 @@ msgctxt "#32549"
 msgid "The configuration in SudoSync.cfg is not marked as completed."
 msgstr "Konfiguracja w SudoSync.cfg nie jest oznaczona jako ukończona."
 
+msgctxt "#32550"
+msgid "Another Kodi"
+msgstr "Inne Kodi"
+
 msgctxt "#32368"
 msgid "The ZIP update package does not exist or is empty."
 msgstr "Pakiet aktualizacji ZIP nie istnieje lub jest pusty."
@@ -1296,6 +1300,30 @@ msgstr "brak pliku .nfo"
 msgctxt "#32376"
 msgid "the .nfo file does not contain the ID {0} (the ID comes from the Kodi database)"
 msgstr "plik .nfo nie zawiera ID {0} (ID pochodzi z bazy Kodi)"
+
+msgctxt "#32377"
+msgid "ZIP package exceeds the {0} MB limit."
+msgstr "Pakiet ZIP przekracza limit {0} MB."
+
+msgctxt "#32378"
+msgid "Disallowed checksum URL (HTTPS required): {0}"
+msgstr "Niedozwolony adres pliku sumy kontrolnej (wymagany HTTPS): {0}"
+
+msgctxt "#32379"
+msgid "Disallowed update download URL (HTTPS required): {0}"
+msgstr "Niedozwolony adres pobierania aktualizacji (wymagany HTTPS): {0}"
+
+msgctxt "#32380"
+msgid "File exceeds the size limit: {0}"
+msgstr "Plik przekracza limit rozmiaru: {0}"
+
+msgctxt "#32381"
+msgid "{0} (ID {1} remains unused)"
+msgstr "{0} (ID {1} pozostaje niewykorzystane)"
+
+msgctxt "#32382"
+msgid "Unknown"
+msgstr "Nieznany"
 
 msgctxt "#32800"
 msgid "Checking the library after the scan"
@@ -1336,3 +1364,7 @@ msgstr "{0} – odcinki {1}/{2}"
 msgctxt "#32809"
 msgid "{0} ({1}/{2})"
 msgstr "{0} ({1}/{2})"
+
+msgctxt "#32810"
+msgid "{0}, season {1}"
+msgstr "{0}, sezon {1}"

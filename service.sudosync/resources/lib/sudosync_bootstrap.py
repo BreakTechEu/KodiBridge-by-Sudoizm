@@ -7,6 +7,7 @@
 # -------------------------------------------------------------------------
 import os
 import re
+import shutil
 import time
 import json
 import xbmc
@@ -297,9 +298,15 @@ def _write_json_file(filepath, obj):
                 _remove_quietly(tmp_file)
                 return False
 
-        if xbmcvfs.rename(tmp_file, filepath):
-            _remove_quietly(tmp_file)
-            return True
+        for attempt in range(3):
+            if xbmcvfs.rename(tmp_file, filepath):
+                _remove_quietly(tmp_file)
+                return True
+            if attempt < 2:
+                try:
+                    xbmc.sleep(150 * (attempt + 1))
+                except Exception:
+                    pass
 
         log("Nie udało się podmienić {} - przywracam z .bak".format(filepath), xbmc.LOGERROR)
         if had_original:
@@ -634,11 +641,11 @@ _LEASE_STATE = {"last_ok_epoch": None}
 _KODI_TAG_RE = re.compile(r"\[/?[A-Za-z]+(?:[ =][^\]]*)?\]")
 
 
-def _clean_client_name(name, fallback="Inne Kodi"):
+def _clean_client_name(name, fallback=None):
     """Device name from a shared file, safe to show: no Kodi markup, printable, short."""
     text = _KODI_TAG_RE.sub("", str(name or ""))
     text = "".join(ch for ch in text if ch.isprintable()).strip()
-    return text[:64] or fallback
+    return text[:64] or (fallback if fallback is not None else tr(32550))
 
 
 def _file_mtime(path):
@@ -798,7 +805,9 @@ def acquire_network_active_kodi_lease(base_path=None, ttl_seconds=ACTIVE_KODI_TT
         "updated_at_epoch": now,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now))),
     }
-    _write_json_file(lock_path, lease_payload)
+    if not _write_json_file(lock_path, lease_payload):
+        log("Nie udało się zapisać dzierżawy aktywnego Kodi.", xbmc.LOGERROR)
+        return False
 
     # Two Kodi started at the same moment may both have found no lease; the
     # later write wins. Read the lease back after a moment and give way if it
@@ -1179,10 +1188,19 @@ def run_bootstrap(force_select_path=False):
         _ensure_client_enrolled_and_initialized(base_path)
         return True
     elif status in ("INVALID", "IO_ERROR"):
-        corrupted_path = base_path + "SudoSync.cfg"
-        backup_path = base_path + "SudoSync.cfg.corrupted_" + str(int(time.time()))
-        if xbmcvfs.exists(corrupted_path):
-            xbmcvfs.copy(corrupted_path, backup_path)
+        if status == "INVALID":
+            corrupted_path = base_path + "SudoSync.cfg"
+            backup_path = base_path + "SudoSync.cfg.corrupted_" + str(int(time.time()))
+            if _b_exists(corrupted_path):
+                unc_src = _bootstrap_win_unc(corrupted_path)
+                unc_dst = _bootstrap_win_unc(backup_path)
+                if unc_src is not None and unc_dst is not None:
+                    try:
+                        shutil.copyfile(unc_src, unc_dst)
+                    except Exception:
+                        pass
+                else:
+                    xbmcvfs.copy(corrupted_path, backup_path)
         xbmcgui.Dialog().ok(tr(32541), tr(32542))
         return False
     else:

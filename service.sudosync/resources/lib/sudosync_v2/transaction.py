@@ -285,7 +285,12 @@ class TransactionRunner(object):
                 for rev_item in reversed(journal["items"]):
                     if rev_item.get("status") == "verified":
                         try:
-                            self._set_details(rev_item, rev_item["before"])
+                            rollback_fields = {
+                                f: rev_item["before"][f]
+                                for f in rev_item["changes"]
+                                if f in rev_item["before"]
+                            } or rev_item["before"]
+                            self._set_details(rev_item, rollback_fields)
                             rev_item["status"] = "rolled_back"
                         except Exception:
                             rolled_back = False

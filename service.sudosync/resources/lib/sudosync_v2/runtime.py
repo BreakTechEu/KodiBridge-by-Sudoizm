@@ -216,7 +216,11 @@ class V2RuntimeComponents(object):
         if not changes:
             self._align_copies()
             published_path = None
-            previous = self.catalog.load(client_id, abort_requested=abort_requested)
+            previous = (
+                preview["previous_snapshot"]
+                if "previous_snapshot" in preview
+                else self.catalog.load(client_id, abort_requested=abort_requested)
+            )
             if publish_local or previous is None:
                 if (previous is None
                         or previous.get("movies") != candidate.get("movies")
@@ -235,7 +239,11 @@ class V2RuntimeComponents(object):
         tx_result = self.transaction_runner.run(plan, client_id, candidate, abort_requested=abort_requested)
         if tx_result.get("status") == "deferred":
             published_path = None
-            previous = self.catalog.load(client_id, abort_requested=abort_requested)
+            previous = (
+                preview["previous_snapshot"]
+                if "previous_snapshot" in preview
+                else self.catalog.load(client_id, abort_requested=abort_requested)
+            )
             if publish_local or previous is None:
                 if (previous is None
                         or previous.get("movies") != candidate.get("movies")
@@ -388,7 +396,11 @@ class V2RuntimeComponents(object):
                 "skipped_nfo_count": res.get("skipped_nfo_count", 0),
             }
         candidate = res["snapshot"]
-        previous = self.catalog.load(client_id, abort_requested=abort_requested)
+        previous = (
+            res["previous_snapshot"]
+            if "previous_snapshot" in res
+            else self.catalog.load(client_id, abort_requested=abort_requested)
+        )
         published_path = None
         if (previous is None
                 or previous.get("movies") != candidate.get("movies")
@@ -579,8 +591,8 @@ def build_v2_runtime(kodi, shared_backend, shared_base_path, lock_factory,
         kodi,
         client_id,
         client_name,
-        lambda: catalog.load(client_id, abort_requested=abort_requested),
-        lambda: catalog.load_peers(exclude_client_id=client_id, abort_requested=abort_requested),
+        lambda abort_requested=abort_requested: catalog.load(client_id, abort_requested=abort_requested),
+        lambda abort_requested=abort_requested: catalog.load_peers(exclude_client_id=client_id, abort_requested=abort_requested),
         max_records=max_records,
         abort_requested=abort_requested,
         sudosync_only=sudosync_only,

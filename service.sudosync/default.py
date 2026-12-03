@@ -61,8 +61,6 @@ def show_status():
         error=mask_vfs_credentials(status.get("last_live_error") or tr(32108)),
     )
 
-    import xbmcaddon
-    addon_version = xbmcaddon.Addon("service.sudosync").getAddonInfo("version")
     sudosync_id_state = tr(32109) if settings.get("sudosync_id_enabled") else tr(32110)
 
     coverage_text = _coverage_text(status.get("kodibridge_id_coverage"), bool(settings.get("sudosync_id_enabled")))
@@ -434,7 +432,12 @@ def main():
                     return
 
                 if not preview:
-                    sync_res = assign_sudosync_ids(show_notification=False, auto_mode=True, is_canceled=is_canceled)
+                    sync_res = assign_sudosync_ids(
+                        show_notification=False,
+                        auto_mode=True,
+                        collected_items=getattr(preview, "collected_items", None),
+                        is_canceled=is_canceled,
+                    )
                     _note_nfo_changes(sync_res)
                     dialog.close()
                     if not isinstance(sync_res, dict):
@@ -525,7 +528,12 @@ def main():
             # process; the running service must drop its cached NFO identifiers.
             # Only when something changed: re-reading every .nfo of a large
             # library over SMB can take minutes.
-            from resources.lib.sudosync_core import request_nfo_cache_refresh
+            from resources.lib.sudosync_core import publish_kodibridge_id_change, request_nfo_cache_refresh
+            if action in ("assignids", "assign_ids"):
+                try:
+                    publish_kodibridge_id_change()
+                except Exception as exc:
+                    log("Cannot announce new KodiBridge IDs: {}".format(exc))
             request_nfo_cache_refresh()
 
 

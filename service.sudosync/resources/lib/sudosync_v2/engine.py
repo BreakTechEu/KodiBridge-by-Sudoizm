@@ -207,6 +207,7 @@ class SyncEngine(object):
                 "aborted": False,
                 "reason": "",
                 "snapshot": candidate,
+                "previous_snapshot": previous,
                 "plan": plan,
                 "skipped_nfos": skipped_nfos,
                 "skipped_nfo_count": len(skipped_nfos),
@@ -302,6 +303,7 @@ class SyncEngine(object):
                 "active": True,
                 "aborted": False,
                 "snapshot": candidate,
+                "previous_snapshot": previous,
                 "skipped_nfos": skipped_nfos,
                 "skipped_nfo_count": len(skipped_nfos),
             }
@@ -396,6 +398,7 @@ class SyncEngine(object):
                 "aborted": False,
                 "reason": "",
                 "snapshot": candidate,
+                "previous_snapshot": previous,
                 "plan": plan,
                 "skipped_nfos": skipped_nfos,
                 "skipped_nfo_count": len(skipped_nfos),

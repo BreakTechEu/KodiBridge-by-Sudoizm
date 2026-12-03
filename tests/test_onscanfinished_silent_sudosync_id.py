@@ -267,6 +267,7 @@ class TestOnScanFinishedAndSilentSudoSyncId(unittest.TestCase):
                 patch.object(sudosync_service, "_is_playing_video", return_value=False), \
                 patch.object(sudosync_service, "_execute_integrated_live_cycle", return_value={"busy": False, "applied_items": 0}), \
                 patch.object(sudosync_service, "assign_sudosync_ids", assign_mock), \
+                patch.object(sudosync_service, "publish_kodibridge_id_change"), \
                 patch.object(sudosync_service, "preview_sudosync_ids", return_value=empty_preview()), \
                 patch.object(sudosync_service.time, "time", return_value=1004.0):
             sudosync_service._run_service()

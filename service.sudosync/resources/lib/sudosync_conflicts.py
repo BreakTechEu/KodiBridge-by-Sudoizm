@@ -489,6 +489,14 @@ def prompt_and_resolve(runtime, conflicts, dismissed, local_client_id, is_busy=N
     """
     if failures is None:
         failures = {}
+    safe_keep_alive = keep_alive
+    if keep_alive is not None:
+        lease_lock = threading.Lock()
+
+        def safe_keep_alive():
+            with lease_lock:
+                return keep_alive()
+
     counts = {"resolved": 0, "outdated": 0, "failed": 0}
     groups = [g for g in group_conflicts(conflicts) if group_key(g) not in dismissed]
     for index, group in enumerate(groups):
@@ -498,16 +506,16 @@ def prompt_and_resolve(runtime, conflicts, dismissed, local_client_id, is_busy=N
         title = item_label(group)
         counter = "{}/{}".format(index + 1, len(groups))
         choices, lease_ok = _run_keeping_lease(
-            lambda: ask_item(group, local_client_id, title, counter), keep_alive, keep_alive_interval,
+            lambda: ask_item(group, local_client_id, title, counter), safe_keep_alive, keep_alive_interval,
         )
         if not choices:
             for rest in groups[index:]:
                 dismissed.add(group_key(rest))
             log("Conflict resolution postponed by the user ({} item(s)).".format(len(groups) - index))
             break
-        if lease_ok and keep_alive is not None:
+        if lease_ok and safe_keep_alive is not None:
             try:
-                lease_ok = bool(keep_alive())
+                lease_ok = bool(safe_keep_alive())
             except Exception as exc:
                 log("Lease refresh before conflict resolution failed: {}".format(exc), xbmc.LOGWARNING)
                 lease_ok = False

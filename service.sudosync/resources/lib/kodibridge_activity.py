@@ -43,10 +43,11 @@ class Activity(object):
     the background window shows "done/total" and a percentage.
     """
 
-    def __init__(self, label, abort, delay=0):
+    def __init__(self, label, abort, delay=0, show_dialog=True):
         self.label = label
         self._abort = abort
         self._delay = delay
+        self._show_dialog = bool(show_dialog)
         self._start = time.monotonic()
         self._dialog = None
         self._attempted = False
@@ -66,7 +67,7 @@ class Activity(object):
         return stop
 
     def _open_if_due(self):
-        if self._attempted or time.monotonic() - self._start < self._delay:
+        if not self._show_dialog or self._attempted or time.monotonic() - self._start < self._delay:
             return
         self._attempted = True
         try:
@@ -139,8 +140,8 @@ class Activity(object):
 
 
 @contextmanager
-def progress(label, abort, delay=0):
-    activity = Activity(label, abort, delay)
+def progress(label, abort, delay=0, show_dialog=True):
+    activity = Activity(label, abort, delay, show_dialog=show_dialog)
     failed = True
     try:
         activity()
@@ -183,6 +184,7 @@ def safe_quit():
     monitor = xbmc.Monitor()
     dialog = xbmcgui.DialogProgress()
     window.setProperty(REQUEST, token)
+    closed = False
     try:
         dialog.create("KodiBridge", tr(32803))
         while window.getProperty(READY) != token and window.getProperty(RUNNING) == "1":
@@ -191,10 +193,15 @@ def safe_quit():
         if dialog.iscanceled() or monitor.abortRequested():
             return
         dialog.close()
+        closed = True
         if window.getProperty(ERROR) == "1" and not xbmcgui.Dialog().yesno("KodiBridge", tr(32804)):
             return
         xbmc.executebuiltin("Quit()")
         monitor.waitForAbort(3)
     finally:
-        dialog.close()
+        if not closed:
+            try:
+                dialog.close()
+            except Exception:
+                pass
         window.clearProperty(REQUEST)
