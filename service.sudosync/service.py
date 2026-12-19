@@ -1213,6 +1213,10 @@ def _run_service_loop():
         # True while the shared folder is unreachable and the service waits for it.
         lease_suspended = False
 
+        # This version has started: the previous one, put aside by the self-update, is no longer needed.
+        from resources.lib.sudosync_core import remove_addon_update_backup
+        remove_addon_update_backup()
+
         while not monitor.abortRequested():
             if activity.quit_boundary(monitor):
                 break

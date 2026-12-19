@@ -1329,6 +1329,10 @@ msgctxt "#32382"
 msgid "Unknown"
 msgstr "Nieznany"
 
+msgctxt "#32383"
+msgid "File {0} in the package does not compile on the Python of this Kodi: {1}"
+msgstr "Plik {0} z pakietu nie daje się skompilować w Pythonie tego Kodi: {1}"
+
 msgctxt "#32800"
 msgid "Checking the library after the scan"
 msgstr "Sprawdzanie pozycji w bibliotece po skanowaniu"

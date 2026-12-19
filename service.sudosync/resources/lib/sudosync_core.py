@@ -717,17 +717,76 @@ def _validate_addon_zip_package(zip_path, expected_version=None, expected_sha256
                         version, expected_version
                     )
                 )
+            for info in file_infos:
+                name = str(info.filename or "").replace("\\", "/")
+                if name.lower().endswith(".py"):
+                    # The package has to run on the Python of this Kodi. Until
+                    # 2.5.0 a package with a file that does not compile was
+                    # installed, and the add-on could not start afterwards.
+                    try:
+                        compile(zf.read(info), name, "exec", dont_inherit=True)
+                    except (SyntaxError, ValueError) as exc:
+                        raise ValueError(tr(32383, name, exc))
             return version
     except zipfile.BadZipFile as exc:
         raise ValueError(tr(32371, exc))
 
 
+ADDON_UPDATE_BACKUP_SUFFIX = ".__sudosync_backup__"
+
+
+def _addon_update_backup_path():
+    addon_path = xbmcvfs.translatePath(xbmcaddon.Addon(ADDON_ID).getAddonInfo("path"))
+    addons_parent = os.path.dirname(os.path.abspath(str(addon_path).rstrip("/\\")))
+    return os.path.join(addons_parent, ADDON_ID + ADDON_UPDATE_BACKUP_SUFFIX)
+
+
+def _keep_addon_update_backup(backup):
+    """Keep the replaced add-on version until the new one has started (remove_addon_update_backup).
+
+    Without addon.xml Kodi does not take the folder for a second copy of the
+    add-on (CAddonMgr::FindAddons only looks at folders with that file). When
+    the manifest cannot be put aside, the folder is deleted as before.
+    """
+    manifest = os.path.join(backup, "addon.xml")
+    put_aside = os.path.join(backup, "addon.xml.previous")
+    try:
+        if os.path.exists(put_aside):
+            os.remove(put_aside)
+        if os.path.exists(manifest):
+            os.rename(manifest, put_aside)
+    except OSError as exc:
+        log("Cannot keep the previous add-on version in {}: {}".format(backup, exc), xbmc.LOGWARNING)
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def remove_addon_update_backup():
+    """Delete the add-on version replaced by the last self-update.
+
+    The service calls it once its start has succeeded. A version that fails
+    before that point leaves its predecessor in place, so the user can put it
+    back by hand (README, "Aktualizacja"). Never raises: cleaning up must not keep the service from starting.
+    """
+    try:
+        backup = _addon_update_backup_path()
+        if os.path.basename(backup) != ADDON_ID + ADDON_UPDATE_BACKUP_SUFFIX or not os.path.isdir(backup):
+            return False
+        shutil.rmtree(backup, ignore_errors=True)
+        if os.path.exists(backup):
+            return False
+        log("Usunięto poprzednią wersję dodatku zachowaną po aktualizacji.")
+        return True
+    except Exception as exc:
+        log("Cannot remove the previous add-on version: {}".format(exc), xbmc.LOGWARNING)
+        return False
+
+
 def _extract_and_swap_addon(local_zip, package_version, source_desc, show_dialogs=True):
     addon_path = xbmcvfs.translatePath(xbmcaddon.Addon(ADDON_ID).getAddonInfo("path"))
-    addon_path = os.path.abspath(addon_path.rstrip("/\\"))
+    addon_path = os.path.abspath(str(addon_path).rstrip("/\\"))
     addons_parent = os.path.dirname(addon_path)
     staging = os.path.join(addons_parent, ADDON_ID + ".__sudosync_update__")
-    backup = os.path.join(addons_parent, ADDON_ID + ".__sudosync_backup__")
+    backup = _addon_update_backup_path()
 
     for path in (staging, backup):
         if os.path.isdir(path):
@@ -782,7 +841,8 @@ def _extract_and_swap_addon(local_zip, package_version, source_desc, show_dialog
         except Exception:
             os.rename(backup, addon_path)
             raise
-        shutil.rmtree(backup, ignore_errors=True)
+        # The previous version stays until the new one has started once.
+        _keep_addon_update_backup(backup)
         xbmc.executebuiltin("UpdateLocalAddons")
     except Exception:
         if os.path.isdir(staging):
@@ -791,14 +851,10 @@ def _extract_and_swap_addon(local_zip, package_version, source_desc, show_dialog
             os.rename(backup, addon_path)
         raise
 
-    # Po udanej instalacji podbijamy min_addon_version w SudoSync.cfg (jeśli skonfigurowano udział)
-    try:
-        from resources.lib.sudosync_bootstrap import update_network_min_version
-        base_path = addon_settings().get("base_path") or ""
-        if base_path:
-            update_network_min_version(base_path, package_version)
-    except Exception as exc:
-        log("Cannot update network min_addon_version after install: {}".format(exc), xbmc.LOGWARNING)
+    # min_addon_version in SudoSync.cfg is not raised here. Until 2.5.0 it was
+    # written right after the swap, so every other Kodi was asked to install
+    # the new version before this Kodi had even started it. The new version
+    # raises it at its first start (enforce_network_version_guard).
 
     log("Self-update installed from {} -> {}".format(source_desc, package_version))
     if show_dialogs:

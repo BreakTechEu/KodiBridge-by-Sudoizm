@@ -7,6 +7,7 @@
 # (at your option) any later version.
 # -------------------------------------------------------------------------
 """Regression tests for the 2.5.0 code-audit fixes."""
+import hashlib
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 import uuid
+import zipfile
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
@@ -845,6 +847,201 @@ class TestIdAssignmentLockAndManifest(unittest.TestCase):
         dialog.yesno.assert_not_called()
         dialog.ok.assert_called_once()
         self.assertEqual(dialog.ok.call_args[0][1], default_module.tr(32142))
+
+
+class TestAddonUpdater(unittest.TestCase):
+    """The self-update on a real folder: what it installs and what it leaves for a failed start."""
+
+    NAME = "kodibridge-by-sudoizm-2.1.0.zip"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addon_dir = os.path.join(self.tmp, "addons", "service.sudosync")
+        self.backup_dir = self.addon_dir + sudosync_core.ADDON_UPDATE_BACKUP_SUFFIX
+        self._write_files(self.addon_dir, {
+            "addon.xml": b'<addon id="service.sudosync" version="2.0.0"></addon>',
+            "old.py": b"OLD = 1\n",
+        })
+        addon = MagicMock()
+        addon.getAddonInfo.return_value = self.addon_dir
+        for patcher in (
+            patch.object(sudosync_core.xbmcaddon, "Addon", return_value=addon),
+            patch.object(sudosync_core.xbmcvfs, "translatePath", side_effect=self._translate),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _translate(self, path):
+        return os.path.join(self.tmp, "packages") if path == "special://home/addons/packages/" else path
+
+    @staticmethod
+    def _write_files(folder, files):
+        for name, payload in files.items():
+            path = os.path.join(folder, *name.split("/"))
+            if not os.path.isdir(os.path.dirname(path)):
+                os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as handle:
+                handle.write(payload)
+
+    def _read(self, folder, name):
+        with open(os.path.join(folder, *name.split("/")), "rb") as handle:
+            return handle.read()
+
+    def _package(self, files, version="2.1.0"):
+        """A real package in the released layout: service.sudosync/ at the root."""
+        entries = {"service.sudosync/addon.xml": ('<addon id="service.sudosync" version="%s"></addon>' % version).encode("utf-8")}
+        entries.update({"service.sudosync/" + name: payload for name, payload in files.items()})
+        path = os.path.join(self.tmp, self.NAME)
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, payload in entries.items():
+                archive.writestr(name, payload)
+        return path
+
+    @staticmethod
+    def _response(payload):
+        response = MagicMock()
+        response.read.side_effect = [payload, b""]
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        return response
+
+    def test_package_with_a_broken_python_file_is_rejected(self):
+        # Until 2.5.0 the package was installed and the add-on could not start afterwards.
+        good = {"resources/lib/new.py": b"# -*- coding: utf-8 -*-\nTEKST = \"Za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87\"\n"}
+        self.assertEqual(sudosync_core._validate_addon_zip_package(self._package(good), "2.1.0"), "2.1.0")
+        for label, source in (("syntax", b"def broken(:\n    pass\n"), ("null bytes", b"x = 1\x00")):
+            path = self._package({"service.py": source})
+            with self.assertRaises(ValueError) as raised:
+                sudosync_core._validate_addon_zip_package(path, "2.1.0")
+            self.assertTrue(
+                str(raised.exception).startswith(tr(32383, "service.sudosync/service.py", "").rstrip()), label)
+        self.assertEqual(self._read(self.addon_dir, "old.py"), b"OLD = 1\n")
+
+    def test_install_replaces_the_files_and_keeps_the_previous_version(self):
+        package = self._package({"service.py": b"NEW = 1\n", "resources/lib/new.py": b"x = 1\n"})
+        result = sudosync_core._extract_and_swap_addon(package, "2.1.0", "test", show_dialogs=False)
+        self.assertTrue(result["installed"])
+        self.assertEqual(self._read(self.addon_dir, "service.py"), b"NEW = 1\n")
+        self.assertEqual(self._read(self.addon_dir, "resources/lib/new.py"), b"x = 1\n")
+        self.assertFalse(os.path.exists(os.path.join(self.addon_dir, "old.py")))
+        self.assertFalse(os.path.exists(self.addon_dir + ".__sudosync_update__"))
+
+        # Until 2.5.0 the previous version was deleted right after the swap. Now it waits aside,
+        # and without addon.xml Kodi does not take its folder for a second copy of the add-on.
+        self.assertEqual(self._read(self.backup_dir, "old.py"), b"OLD = 1\n")
+        self.assertFalse(os.path.exists(os.path.join(self.backup_dir, "addon.xml")))
+        self.assertIn(b'version="2.0.0"', self._read(self.backup_dir, "addon.xml.previous"))
+
+        # The service deletes it once this version has started.
+        self.assertTrue(sudosync_core.remove_addon_update_backup())
+        self.assertFalse(os.path.exists(self.backup_dir))
+        self.assertFalse(sudosync_core.remove_addon_update_backup())
+        self.assertTrue(os.path.isdir(self.addon_dir))
+
+    def test_failed_swap_restores_the_previous_version(self):
+        package = self._package({"service.py": b"NEW = 1\n"})
+        rename_original = os.rename
+
+        def rename(source, target):
+            if os.path.basename(source) == "service.sudosync.__sudosync_update__":
+                raise OSError("drive busy")
+            return rename_original(source, target)
+
+        with patch("os.rename", side_effect=rename):
+            with self.assertRaises(OSError):
+                sudosync_core._extract_and_swap_addon(package, "2.1.0", "test", show_dialogs=False)
+        self.assertEqual(self._read(self.addon_dir, "old.py"), b"OLD = 1\n")
+        self.assertIn(b'version="2.0.0"', self._read(self.addon_dir, "addon.xml"))
+        self.assertFalse(os.path.exists(self.backup_dir))
+        self.assertFalse(os.path.exists(self.addon_dir + ".__sudosync_update__"))
+
+    def test_min_addon_version_is_not_raised_at_install(self):
+        # Until 2.5.0 the minimum on the share was raised right after the swap: every other Kodi was
+        # asked to install the new version before this Kodi had started it.
+        package = self._package({"service.py": b"NEW = 1\n"})
+        with patch.object(bootstrap, "update_network_min_version") as raise_min, \
+                patch.object(sudosync_core, "addon_settings", return_value={"base_path": ID_BASE}):
+            sudosync_core._extract_and_swap_addon(package, "2.1.0", "test", show_dialogs=False)
+        raise_min.assert_not_called()
+
+    def test_sidecar_file_gives_the_digest_and_the_package_is_installed(self):
+        package = self._package({"service.py": b"NEW = 1\n"})
+        with open(package, "rb") as handle:
+            data = handle.read()
+        digest = hashlib.sha256(data).hexdigest()
+        url = "https://github.com/BreakTechEu/KodiBridge-by-Sudoizm/releases/download/2.1.0/" + self.NAME
+        sidecar = self._response("{}  {}".format(digest, self.NAME).encode("ascii"))
+        info = {"available": True, "version": "2.1.0", "filename": self.NAME, "download_url": url,
+                "sha256": "", "sha256_url": url + ".sha256", "current_version": "2.0.0"}
+        with patch("urllib.request.urlopen", side_effect=[sidecar, self._response(data)]) as urlopen, \
+                patch.object(sudosync_core.xbmcgui, "Dialog") as dialog:
+            result = sudosync_core.install_github_update(update_info=info, show_dialogs=False, timeout=7)
+        self.assertTrue(result["installed"])
+        self.assertEqual([call.args[0].full_url for call in urlopen.call_args_list], [url + ".sha256", url])
+        self.assertEqual({call.kwargs.get("timeout") for call in urlopen.call_args_list}, {7})
+        dialog.yesno.assert_not_called()
+        # The whole way: sidecar, download, digest, validation with the Python check, real swap.
+        self.assertEqual(self._read(self.addon_dir, "service.py"), b"NEW = 1\n")
+        self.assertTrue(os.path.isdir(self.backup_dir))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "packages", self.NAME + ".part")))
+
+    def test_package_that_does_not_match_the_sidecar_is_not_installed(self):
+        package = self._package({"service.py": b"NEW = 1\n"})
+        with open(package, "rb") as handle:
+            data = handle.read()
+        url = "https://github.com/BreakTechEu/KodiBridge-by-Sudoizm/releases/download/2.1.0/" + self.NAME
+        sidecar = self._response(("{}  {}".format("ab" * 32, self.NAME)).encode("ascii"))
+        info = {"available": True, "version": "2.1.0", "filename": self.NAME, "download_url": url,
+                "sha256_url": url + ".sha256"}
+        with patch("urllib.request.urlopen", side_effect=[sidecar, self._response(data)]), \
+                patch.object(sudosync_core.xbmcgui, "Dialog"):
+            with self.assertRaises(ValueError):
+                sudosync_core.install_github_update(update_info=info, show_dialogs=False)
+        self.assertEqual(self._read(self.addon_dir, "old.py"), b"OLD = 1\n")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "packages", self.NAME)))
+
+    def test_expected_digest_fails_closed(self):
+        fetch = sudosync_core._fetch_expected_sha256
+        self.assertEqual(fetch({"sha256": "cd" * 32}, self.NAME, 5), "cd" * 32)
+        with patch("urllib.request.urlopen") as urlopen:
+            with self.assertRaises(ValueError):
+                # Only HTTPS: the digest decides what gets installed.
+                fetch({"sha256_url": "http://example.com/" + self.NAME + ".sha256"}, self.NAME, 5)
+        urlopen.assert_not_called()
+        for payload in (("ab" * 32 + "  other.zip").encode("ascii"), b""):
+            with patch("urllib.request.urlopen", return_value=self._response(payload)):
+                with self.assertRaises(ValueError):
+                    # The sidecar names another file, or is empty.
+                    fetch({"sha256_url": "https://example.com/x.sha256"}, self.NAME, 5)
+        with patch("urllib.request.urlopen", side_effect=IOError("offline")):
+            with self.assertRaises(IOError):
+                fetch({"sha256_url": "https://example.com/x.sha256"}, self.NAME, 5)
+
+    def test_replace_is_retried_while_the_file_is_busy(self):
+        source, target = os.path.join(self.tmp, "a.json"), os.path.join(self.tmp, "b.json")
+        replace_original = os.replace
+        attempts = []
+
+        def replace(src, dst):
+            attempts.append(src)
+            if len(attempts) < 3:
+                raise OSError("access denied")
+            return replace_original(src, dst)
+
+        self._write_files(self.tmp, {"a.json": b"new", "b.json": b"old"})
+        with patch("os.replace", side_effect=replace), patch.object(sudosync_core.xbmc, "sleep") as sleep:
+            sudosync_core._replace_with_retry(source, target, attempts=5, delay_ms=10)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [10, 20])
+        self.assertEqual(self._read(self.tmp, "b.json"), b"new")
+
+        with patch("os.replace", side_effect=OSError("access denied")) as replace, \
+                patch.object(sudosync_core.xbmc, "sleep") as sleep:
+            with self.assertRaises(OSError):
+                sudosync_core._replace_with_retry(source, target, attempts=3, delay_ms=1)
+        self.assertEqual(replace.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
 
 
 if __name__ == "__main__":
