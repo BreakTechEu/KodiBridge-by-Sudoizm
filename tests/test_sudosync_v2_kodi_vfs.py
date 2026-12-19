@@ -125,11 +125,11 @@ class TestKodiVFSBackend(unittest.TestCase):
                 return super(CredConflictVFS, self).listdir(path)
 
         vfs = CredConflictVFS()
-        vfs.files["smb://192.168.69.100/Wideo/.SudoSync/clients/peer.json"] = "{}"
-        vfs.directories["smb://192.168.69.100/Wideo/.SudoSync/clients"] = True
+        vfs.files["smb://192.0.2.10/Wideo/.SudoSync/clients/peer.json"] = "{}"
+        vfs.directories["smb://192.0.2.10/Wideo/.SudoSync/clients"] = True
         backend = KodiVFSBackend(vfs, max_bytes=64, allow_win_unc=False)
 
-        cred_dir = "smb://user:pass@192.168.69.100/Wideo/.SudoSync/clients"
+        cred_dir = "smb://user:pass@192.0.2.10/Wideo/.SudoSync/clients"
         self.assertTrue(backend.exists(cred_dir))
         self.assertTrue(backend.mkdirs(cred_dir))
         self.assertEqual(backend.listdir(cred_dir), ([], ["peer.json"]))
@@ -167,7 +167,7 @@ class TestKodiVFSBackend(unittest.TestCase):
             with patch("resources.lib.sudosync_v2.kodi_vfs._smb_to_unc_parts", side_effect=fake_smb_to_unc_parts), \
                     patch("resources.lib.sudosync_v2.kodi_vfs.os.name", "nt"):
                 backend = KodiVFSBackend(BrokenVFS(), max_bytes=128, allow_win_unc=True)
-                base_smb = "smb://xiaomi:wrongpass@192.168.69.100/Wideo/.SudoSync/clients"
+                base_smb = "smb://kodi:wrongpass@192.0.2.10/Wideo/.SudoSync/clients"
                 self.assertTrue(backend.mkdirs(base_smb))
                 self.assertTrue(backend.exists(base_smb))
                 file_smb = base_smb + "/android.json"
@@ -180,7 +180,7 @@ class TestKodiVFSBackend(unittest.TestCase):
                 self.assertFalse(backend.exists(renamed_smb))
 
                 # Also verify write_text creates nested transaction directories automatically
-                nested_tx = "smb://xiaomi:wrongpass@192.168.69.100/Wideo/.SudoSync/transactions/backups/backup-1.json"
+                nested_tx = "smb://kodi:wrongpass@192.0.2.10/Wideo/.SudoSync/transactions/backups/backup-1.json"
                 self.assertTrue(backend.write_text(nested_tx, '{"ok": 1}'))
                 self.assertEqual(backend.read_text(nested_tx), '{"ok": 1}')
         finally:
@@ -215,7 +215,7 @@ class TestKodiVFSMetadataReader(unittest.TestCase):
 class WindowsLongPathTests(unittest.TestCase):
     def test_long_unc_path_gets_extended_prefix(self):
         from resources.lib.sudosync_v2.kodi_vfs import _long_unc
-        long_path = "\\\\192.168.69.100\\Wideo\\" + "\\".join(["Folder name with many words " * 2] * 4) + "\\episode.nfo"
+        long_path = "\\\\192.0.2.10\\Wideo\\" + "\\".join(["Folder name with many words " * 3] * 4) + "\\episode.nfo"
         self.assertGreater(len(long_path), 260)
         self.assertEqual(_long_unc(long_path), "\\\\?\\UNC\\" + long_path[2:])
         self.assertEqual(_long_unc(_long_unc(long_path)), _long_unc(long_path))

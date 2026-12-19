@@ -33,7 +33,7 @@ class TestSentinelPathRemoval(unittest.TestCase):
 
     def test_custom_sentinel_path_treated_normally_and_does_not_run_folder_wizard(self):
         dialog = MagicMock()
-        sentinel_path = "smb://192.168.69.100/Wideo/.SudoSync/"
+        sentinel_path = "smb://192.0.2.10/Wideo/.SudoSync/"
         with patch.object(bootstrap, "get_base_path", return_value=sentinel_path), \
                 patch.object(bootstrap, "test_vfs_rw", return_value=(True, "OK")), \
                 patch.object(bootstrap, "read_sudosync_cfg", return_value=("VALID", {
@@ -57,7 +57,7 @@ class TestSentinelPathRemoval(unittest.TestCase):
             self.assertEqual(settings["base_path"], "")
 
     def test_core_addon_settings_accepts_sentinel_path(self):
-        sentinel_path = "smb://192.168.69.100/Wideo/.SudoSync/"
+        sentinel_path = "smb://192.0.2.10/Wideo/.SudoSync/"
         addon_mock = MagicMock()
         addon_mock.getSetting.side_effect = lambda key: sentinel_path if key == "base_path" else ""
         with patch.object(core.xbmcaddon, "Addon", return_value=addon_mock):
@@ -324,23 +324,23 @@ class TestGitHubUpdateAndNetworkVersionGuard(unittest.TestCase):
         self.assertEqual(calls, 1)
 
     def test_mask_vfs_credentials_strips_login_and_password(self):
-        raw_url = "smb://user:Secret%24Pass@192.168.69.100/Wideo/.SudoSync/"
+        raw_url = "smb://user:Secret%24Pass@192.0.2.10/Wideo/.SudoSync/"
         self.assertEqual(
             core.mask_vfs_credentials(raw_url),
-            "smb://192.168.69.100/Wideo/.SudoSync/",
+            "smb://192.0.2.10/Wideo/.SudoSync/",
         )
         self.assertEqual(
             bootstrap.mask_vfs_credentials(raw_url),
-            "smb://192.168.69.100/Wideo/.SudoSync/",
+            "smb://192.0.2.10/Wideo/.SudoSync/",
         )
 
     def test_addon_settings_prefix_fallback_strips_credentials(self):
-        raw_url = "smb://admin:TajneHaslo@192.168.69.100/Wideo/.SudoSync/"
+        raw_url = "smb://admin:TajneHaslo@192.0.2.10/Wideo/.SudoSync/"
         addon_mock = MagicMock()
         addon_mock.getSetting.side_effect = lambda key: raw_url if key == "base_path" else ""
         with patch.object(core.xbmcaddon, "Addon", return_value=addon_mock):
             settings = core.addon_settings()
-            self.assertEqual(settings["sudosync_id_prefix"], "192.168.69.100")
+            self.assertEqual(settings["sudosync_id_prefix"], "192.0.2.10")
             self.assertNotIn("TajneHaslo", settings["sudosync_id_prefix"])
 
     def test_network_active_kodi_lease_blocks_second_active_client_and_allows_expired_takeover(self):

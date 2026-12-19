@@ -1288,7 +1288,7 @@ class TestSettingsAndDialogs(unittest.TestCase):
 
     def test_version_guard_dialog_does_not_show_share_credentials(self):
         # The user picked a ZIP on the share; the path carries the login and the password.
-        secret = "xiaomi:Tajne-Haslo"
+        secret = "kodi:Tajne-Haslo"
         cfg = {"schema_version": 1, "configuration": {"completed": True},
                "network_settings": {"sudosync_id_enabled": False, "sudosync_id_prefix": "", "min_addon_version": "2.1.0"}}
         dialog = MagicMock()
@@ -1307,7 +1307,7 @@ class TestSettingsAndDialogs(unittest.TestCase):
             self.assertNotIn("Tajne-Haslo", message)
 
     def test_read_write_test_message_does_not_show_share_credentials(self):
-        share = "smb://xiaomi:Tajne-Haslo@192.0.2.10/Wideo/.KodiBridge/"
+        share = "smb://kodi:Tajne-Haslo@192.0.2.10/Wideo/.KodiBridge/"
         with patch.object(bootstrap, "_bootstrap_win_unc", return_value=None), \
                 patch.object(bootstrap, "_b_exists", return_value=True), \
                 patch.object(bootstrap.xbmcvfs, "File", side_effect=OSError(share + " is offline")):
@@ -1315,7 +1315,7 @@ class TestSettingsAndDialogs(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("is offline", message)
         self.assertNotIn("Tajne-Haslo", message)
-        self.assertNotIn("xiaomi", message)
+        self.assertNotIn("kodi", message)
 
 
 if __name__ == "__main__":
