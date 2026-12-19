@@ -10,6 +10,7 @@
 import json
 import os
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -24,8 +25,12 @@ for _path in (REPO_ROOT, os.path.join(REPO_ROOT, "service.sudosync")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from resources.lib.sudosync_v2.kodi_rpc import KodiRpcError  # noqa: E402
+import service as sudosync_service  # noqa: E402
+from resources.lib import sudosync_bootstrap as bootstrap  # noqa: E402
+from resources.lib.sudosync_i18n import tr  # noqa: E402
+from resources.lib.sudosync_v2.kodi_rpc import KodiRpcError, OperationAborted  # noqa: E402
 from resources.lib.sudosync_v2.runtime import ProcessLocalLockFactory, build_v2_runtime  # noqa: E402
+from resources.lib.sudosync_v2.session import SharedOperationCoordinator  # noqa: E402
 from resources.lib.sudosync_v2.storage import (  # noqa: E402
     MIN_DOCUMENT_BYTES, RepositoryError, SharedJsonRepository, document_limit_bytes,
 )
@@ -429,6 +434,192 @@ class TestPruneOldSessions(unittest.TestCase):
 
     def test_store_without_backend_never_prunes(self):
         self.assertIsNone(TransactionStore(self.repository, BASE).prune_old_sessions(NOW))
+
+
+LEASE_BASE = "smb://nas/Wideo/.KodiBridge/"
+
+
+class TestLeaseOwnership(unittest.TestCase):
+    def refresh(self, lease, now):
+        with patch.object(bootstrap, "_read_json_file", return_value=("VALID", dict(lease))), \
+                patch.object(bootstrap, "_local_client_identity", return_value=("client-Local", "Salon")), \
+                patch.object(bootstrap, "_get_local_addon_version", return_value=""), \
+                patch.object(bootstrap, "_write_json_file", return_value=True) as write:
+            ok = bootstrap.refresh_network_active_kodi_lease(LEASE_BASE, now_epoch=now)
+        return ok, write
+
+    def test_lease_of_another_kodi_is_a_takeover_whatever_its_timestamp_says(self):
+        # Until 2.5.0 a lease that looked older than the TTL was overwritten. With a wrong clock on one device
+        # that let two Kodi run at once, each overwriting the other's lease every minute.
+        for stamp in (1000.0, 99999.0):  # long ago by our clock, and in the future
+            ok, write = self.refresh({"client_id": "client-Peer", "client_name": "Sypialnia", "updated_at_epoch": stamp}, 5000.0)
+            self.assertFalse(ok, stamp)
+            write.assert_not_called()
+
+    def test_own_lease_is_refreshed_whatever_its_timestamp_says(self):
+        ok, write = self.refresh({"client_id": "client-Local", "updated_at_epoch": 1000.0}, 5000.0)
+        self.assertTrue(ok)
+        write.assert_called_once()
+
+    def test_lease_refresh_is_due_sixty_seconds_after_the_last_one(self):
+        monotonic = bootstrap._LEASE_STATE["last_ok_monotonic"]
+        try:
+            bootstrap._LEASE_STATE["last_ok_monotonic"] = None
+            self.assertTrue(bootstrap.lease_refresh_due())
+            bootstrap._LEASE_STATE["last_ok_monotonic"] = time.monotonic()
+            self.assertFalse(bootstrap.lease_refresh_due())
+            bootstrap._LEASE_STATE["last_ok_monotonic"] = time.monotonic() - 61.0
+            self.assertTrue(bootstrap.lease_refresh_due())
+        finally:
+            bootstrap._LEASE_STATE["last_ok_monotonic"] = monotonic
+
+    def test_active_session_id_names_the_unfinished_operation(self):
+        coordinator = SharedOperationCoordinator(
+            InMemorySharedBackend(), lambda path: NoopLock(), BASE + "/transactions/active-operation.json")
+        self.assertIsNone(coordinator.active_session_id())
+        session_id = coordinator.acquire(CLIENT_A)
+        self.assertEqual(coordinator.active_session_id(), session_id)
+
+
+class TestLeaseHeartbeat(unittest.TestCase):
+    def heartbeat(self, refresh, due=lambda interval: True, base_path=LEASE_BASE, on_lost=None, tick=0.01):
+        return sudosync_service._LeaseHeartbeat(base_path, on_lost or (lambda: None), refresh=refresh, due=due, tick=tick)
+
+    def test_refreshes_when_due_and_stops_the_running_step_when_the_lease_is_lost(self):
+        lost = threading.Event()
+        calls = []
+        results = iter([True, False])
+
+        def refresh(base_path):
+            calls.append(base_path)
+            return next(results)
+
+        heartbeat = self.heartbeat(refresh, on_lost=lost.set)
+        heartbeat.start()
+        self.assertTrue(lost.wait(5.0))
+        heartbeat.stop()
+        self.assertEqual(calls, [LEASE_BASE, LEASE_BASE])
+        time.sleep(0.05)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(heartbeat._thread)
+
+    def test_does_not_refresh_while_the_loop_refreshed_the_lease_recently(self):
+        calls = []
+        heartbeat = self.heartbeat(lambda base_path: calls.append(base_path) or True, due=lambda interval: False)
+        heartbeat.start()
+        time.sleep(0.05)
+        heartbeat.stop()
+        self.assertEqual(calls, [])
+
+    def test_follows_the_shared_folder_setting_while_the_service_runs(self):
+        calls = []
+        current = [LEASE_BASE]
+        heartbeat = self.heartbeat(lambda base_path: calls.append(base_path) or True, base_path=lambda: current[0])
+        heartbeat.start()
+        current[0] = "smb://nas/Elsewhere/.KodiBridge/"
+        deadline = time.monotonic() + 5.0
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        heartbeat.stop()
+        self.assertEqual(calls, ["smb://nas/Elsewhere/.KodiBridge/"])
+
+
+class TestLeaseLossWhileAStepRuns(unittest.TestCase):
+    def setUp(self):
+        self.flag = sudosync_service._LEASE_LOST_WHILE_BUSY
+        self.flag["lost"] = False
+        self.addCleanup(self.flag.__setitem__, "lost", False)
+
+    def test_abort_check_of_a_running_step_stops_the_step(self):
+        monitor = MagicMock()
+        monitor.abortRequested.return_value = False
+        monitor.scanning = False
+        self.assertFalse(sudosync_service._cycle_abort(monitor)())
+        self.flag["lost"] = True
+        self.assertTrue(sudosync_service._cycle_abort(monitor)())
+
+    def test_interrupted_cycle_is_not_shown_as_a_failure(self):
+        v2_runtime = MagicMock()
+        v2_runtime.sync_cycle.side_effect = OperationAborted("Transaction aborted by cancellation request")
+        monitor = MagicMock()
+        monitor.abortRequested.return_value = False
+        monitor.scanning = False
+        self.flag["lost"] = True
+        with patch.object(sudosync_service, "_report_sync_failure") as report_failure, \
+                patch.object(sudosync_service, "update_local_status_from_v2") as update_status:
+            result = sudosync_service._run_live_cycle(v2_runtime, monitor, False, False, True)
+        self.assertEqual((result["busy"], result["lease_lost"], result.get("error")), (True, True, None))
+        report_failure.assert_not_called()
+        update_status.assert_not_called()
+
+
+class TestServiceWithoutTheSharedFolder(unittest.TestCase):
+    """The NAS restarts: its share is unreachable for a few minutes, longer than the lease lasts."""
+
+    def run_service(self, monitor, acquire_results, peer=None, refresh_result=False):
+        import service as sudosync_service
+        dialog = MagicMock()
+        patches = [
+            patch("resources.lib.sudosync_bootstrap.run_bootstrap", return_value=True),
+            patch("resources.lib.sudosync_v2.runtime.build_kodi_v2_runtime", return_value=MagicMock()),
+            patch.object(sudosync_service, "SudoSyncMonitor", return_value=monitor),
+            patch.object(sudosync_service, "addon_settings", return_value={
+                "base_path": LEASE_BASE, "client_name": "Salon", "interval_seconds": 300,
+                "live_poll_seconds": 60, "live_sync_enabled": False,
+            }),
+            patch.object(sudosync_service, "read_shared_config", return_value={"initialization": {"completed": False}}),
+            patch.object(sudosync_service, "_initial_snapshot_and_analyse"),
+            patch.object(sudosync_service.time, "time", return_value=1000.0),
+            patch("resources.lib.sudosync_bootstrap.refresh_network_active_kodi_lease", return_value=refresh_result),
+            patch("resources.lib.sudosync_bootstrap.is_network_addon_version_newer", return_value=(False, "", "", {})),
+            patch("resources.lib.sudosync_bootstrap.find_active_peer_kodi", return_value=peer),
+            patch("resources.lib.sudosync_bootstrap.acquire_network_active_kodi_lease", side_effect=acquire_results),
+            patch.object(sudosync_service.xbmcgui, "Dialog", return_value=dialog),
+            patch("resources.lib.sudosync_bootstrap.release_network_active_kodi_lease"),
+        ]
+        mocks = [patched.start() for patched in patches]
+        try:
+            sudosync_service._run_service()
+        finally:
+            for patched in patches:
+                patched.stop()
+        return dialog, mocks
+
+    @staticmethod
+    def monitor():
+        monitor = MagicMock()
+        monitor.aborted = False
+        monitor.dirty = False
+        monitor.scanning = False
+        monitor.abortRequested.return_value = False
+        return monitor
+
+    def test_service_waits_for_the_folder_and_holds_the_lease_again(self):
+        # Until 2.5.0 the service stopped for good and synchronized no more until Kodi was restarted.
+        monitor = self.monitor()
+        monitor.waitForAbort.side_effect = [False, False, True]
+        dialog, mocks = self.run_service(monitor, acquire_results=[False, True])
+        refresh, find_peer, acquire, release = mocks[7], mocks[9], mocks[10], mocks[12]
+        refresh.assert_called_once()
+        self.assertEqual(find_peer.call_count, 2)
+        # First try: the folder is still unreachable. Second try, 30 s later: the lease is held again.
+        self.assertEqual(acquire.call_count, 2)
+        dialog.notification.assert_called_once()
+        self.assertEqual(dialog.notification.call_args[0][1], tr(32225))
+        # The service ran on: after the lease was regained the loop worked again (the shared configuration
+        # is read at the start and once more in the loop; the service that stopped at the loss read it once).
+        self.assertGreaterEqual(mocks[4].call_count, 2)
+        release.assert_called_once()
+        self.assertFalse(sudosync_service._HAS_ACTIVE_LEASE["held"])
+
+    def test_service_stops_when_another_kodi_holds_the_lease_once_the_folder_is_back(self):
+        monitor = self.monitor()
+        monitor.waitForAbort.side_effect = [False]
+        dialog, mocks = self.run_service(monitor, acquire_results=[], peer=("client-Peer", "Sypialnia"))
+        mocks[10].assert_not_called()
+        dialog.notification.assert_called_once()
+        self.assertEqual(dialog.notification.call_args[0][1], tr(32216))
+        mocks[12].assert_called_once()
 
 
 if __name__ == "__main__":

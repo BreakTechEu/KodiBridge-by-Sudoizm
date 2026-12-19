@@ -8,6 +8,7 @@
 import os
 import re
 import shutil
+import threading
 import time
 import json
 import xbmc
@@ -637,7 +638,12 @@ def _local_client_identity():
 LEASE_READ_ATTEMPTS = 3
 LEASE_READ_RETRY_SECONDS = 5
 LEASE_VERIFY_DELAY_MS = 2000
-_LEASE_STATE = {"last_ok_epoch": None}
+# How often the running service refreshes the lease (shorter than the TTL).
+ACTIVE_KODI_LEASE_REFRESH_SECONDS = 60
+_LEASE_STATE = {"last_ok_epoch": None, "last_ok_monotonic": None}
+# The service loop, its heartbeat thread and the keep-alive of an open dialog
+# may all refresh the lease: one refresh at a time.
+_REFRESH_LOCK = threading.Lock()
 _KODI_TAG_RE = re.compile(r"\[/?[A-Za-z]+(?:[ =][^\]]*)?\]")
 
 
@@ -676,10 +682,14 @@ def _write_probe(path):
 
 
 def _nas_clock_age(base, lock_path):
-    """Age of the lease file measured by the NAS clock, or None when unavailable.
+    """Age of the lease file measured by the file server's clock, or None when unavailable.
 
-    The lease file and a freshly written probe file both get their modification
-    time from the file server, so device clocks do not matter.
+    The lease file and a freshly written probe file are compared, so the device
+    clocks do not matter when the file server sets the modification times.
+    SMB and NFS usually let the writing device set them, so this is the age by
+    the clocks of the two devices there (the same as the fallback below). It is
+    used only when another Kodi starts; a running Kodi notices a takeover by
+    the owner named in the lease file (refresh_network_active_kodi_lease).
     """
     lock_mtime = _file_mtime(lock_path)
     if lock_mtime is None:
@@ -820,69 +830,95 @@ def acquire_network_active_kodi_lease(base_path=None, ttl_seconds=ACTIVE_KODI_TT
             _report_active_peer_kodi(owner_id, _clean_client_name(current.get("client_name") or owner_id))
             return False
     _LEASE_STATE["last_ok_epoch"] = now
+    _LEASE_STATE["last_ok_monotonic"] = time.monotonic()
     return True
 
 
-def refresh_network_active_kodi_lease(base_path=None, ttl_seconds=ACTIVE_KODI_TTL_SECONDS, now_epoch=None):
-    """Refresh the active Kodi heartbeat on NAS; return False on peer takeover or outdated addon version."""
-    try:
-        base = (base_path or get_base_path()).rstrip("/")
-        if not base:
-            return True
-        lock_path = _active_kodi_lock_path(base)
-        client_id, client_name = _local_client_identity()
-        local_version = _get_local_addon_version()
-        now = float(now_epoch if now_epoch is not None else time.time())
+def lease_refresh_due(interval=ACTIVE_KODI_LEASE_REFRESH_SECONDS):
+    """True when no thread of this Kodi refreshed the lease for ``interval`` seconds."""
+    last = _LEASE_STATE.get("last_ok_monotonic")
+    return last is None or (time.monotonic() - last) >= float(interval)
 
-        if local_version:
-            remote_min = _discover_highest_network_addon_version(base + "/")
-            if remote_min:
-                from resources.lib.sudosync_core import _numeric_version
-                if _numeric_version(local_version) < _numeric_version(remote_min):
-                    log(
-                        "Wykryto nowszą wymaganą wersję KodiBridge w sieci ({}) podczas działania usługi (lokalna: {}). Zatrzymuję usługę.".format(
-                            remote_min, local_version
-                        ),
-                        xbmc.LOGWARNING,
-                    )
-                    return False
 
-        status, existing = _read_json_file(lock_path)
-        if status == "VALID" and isinstance(existing, dict):
-            owner_id = str(existing.get("client_id") or "").strip()
-            owner_name = _clean_client_name(existing.get("client_name") or owner_id)
-            if (owner_id and owner_id != client_id
-                    and _lease_is_fresh(base, lock_path, existing, ttl_seconds, now)):
+def _refresh_lease_unserialized(base_path, ttl_seconds, now_epoch):
+    base = (base_path or get_base_path()).rstrip("/")
+    if not base:
+        return True
+    lock_path = _active_kodi_lock_path(base)
+    client_id, client_name = _local_client_identity()
+    local_version = _get_local_addon_version()
+    now = float(now_epoch if now_epoch is not None else time.time())
+
+    if local_version:
+        remote_min = _discover_highest_network_addon_version(base + "/")
+        if remote_min:
+            from resources.lib.sudosync_core import _numeric_version
+            if _numeric_version(local_version) < _numeric_version(remote_min):
                 log(
-                    "Dzierżawa aktywnego Kodi została przejęta przez inne urządzenie: {} (id={}).".format(
-                        owner_name, owner_id
+                    "Wykryto nowszą wymaganą wersję KodiBridge w sieci ({}) podczas działania usługi (lokalna: {}). Zatrzymuję usługę.".format(
+                        remote_min, local_version
                     ),
                     xbmc.LOGWARNING,
                 )
                 return False
 
-        lease_payload = {
-            "client_id": client_id,
-            "client_name": client_name,
-            "addon_version": local_version,
-            "updated_at_epoch": now,
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now))),
-        }
-        if not _write_json_file(lock_path, lease_payload):
-            raise IOError(tr(32518))
-        _LEASE_STATE["last_ok_epoch"] = now
-        return True
-    except Exception as exc:
-        log("Błąd odświeżania dzierżawy aktywnego Kodi: {}".format(exc), xbmc.LOGWARNING)
-        # Przejściowy błąd I/O sieci nie oznacza konfliktu urządzeń, ale po
-        # upływie TTL inne Kodi może już uznać dzierżawę za wolną.
-        now = float(now_epoch if now_epoch is not None else time.time())
-        last_ok = _LEASE_STATE.get("last_ok_epoch")
-        if last_ok is not None and (now - last_ok) >= float(ttl_seconds):
-            log("Dzierżawa aktywnego Kodi nie była odświeżona od {:.0f} s. Zatrzymuję usługę.".format(now - last_ok),
-                xbmc.LOGERROR)
+    status, existing = _read_json_file(lock_path)
+    if status == "VALID" and isinstance(existing, dict):
+        owner_id = str(existing.get("client_id") or "").strip()
+        if owner_id and owner_id != client_id:
+            # Only this Kodi writes the lease while it runs, so the lease names
+            # another client only when that Kodi wrote it after our last
+            # refresh. Its timestamp is not compared with our clock: with wrong
+            # device clocks that let two Kodi run at once (until 2.5.0 a lease
+            # that looked older than the TTL was overwritten here).
+            log(
+                "Dzierżawa aktywnego Kodi została przejęta przez inne urządzenie: {} (id={}).".format(
+                    _clean_client_name(existing.get("client_name") or owner_id), owner_id
+                ),
+                xbmc.LOGWARNING,
+            )
             return False
+
+    lease_payload = {
+        "client_id": client_id,
+        "client_name": client_name,
+        "addon_version": local_version,
+        "updated_at_epoch": now,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now))),
+    }
+    if not _write_json_file(lock_path, lease_payload):
+        raise IOError(tr(32518))
+    _LEASE_STATE["last_ok_epoch"] = now
+    _LEASE_STATE["last_ok_monotonic"] = time.monotonic()
+    return True
+
+
+def refresh_network_active_kodi_lease(base_path=None, ttl_seconds=ACTIVE_KODI_TTL_SECONDS, now_epoch=None):
+    """Refresh the active Kodi heartbeat on NAS; return False on peer takeover or outdated addon version.
+
+    A lease that names another client always counts as a takeover, whatever its
+    timestamp. False is also returned when the lease could not be refreshed for
+    longer than it stays valid (the shared folder was unreachable).
+    """
+    if not _REFRESH_LOCK.acquire(False):
+        # Another thread of this Kodi is refreshing the lease right now.
         return True
+    try:
+        try:
+            return _refresh_lease_unserialized(base_path, ttl_seconds, now_epoch)
+        except Exception as exc:
+            log("Błąd odświeżania dzierżawy aktywnego Kodi: {}".format(exc), xbmc.LOGWARNING)
+            # Przejściowy błąd I/O sieci nie oznacza konfliktu urządzeń, ale po
+            # upływie TTL inne Kodi może już uznać dzierżawę za wolną.
+            now = float(now_epoch if now_epoch is not None else time.time())
+            last_ok = _LEASE_STATE.get("last_ok_epoch")
+            if last_ok is not None and (now - last_ok) >= float(ttl_seconds):
+                log("Dzierżawa aktywnego Kodi nie była odświeżana od {:.0f} s.".format(now - last_ok),
+                    xbmc.LOGERROR)
+                return False
+            return True
+    finally:
+        _REFRESH_LOCK.release()
 
 
 def release_network_active_kodi_lease(base_path=None):
