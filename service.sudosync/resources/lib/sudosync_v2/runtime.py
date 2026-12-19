@@ -24,7 +24,7 @@ from .native_shared_lock import NativeSharedFileLockFactory
 from .planning import apply_plan_to_snapshot
 from .recovery import RecoveryRunner
 from .session import SharedOperationCoordinator
-from .storage import SharedJsonRepository
+from .storage import SharedJsonRepository, document_limit_bytes
 from .transaction import TransactionRunner
 from .transaction_store import TransactionStore
 from .kodi_rpc import KodiJsonRpcAdapter, invoke_with_abort
@@ -573,13 +573,19 @@ def build_v2_runtime(kodi, shared_backend, shared_base_path, lock_factory,
     if not isinstance(shared_base_path, str) or not shared_base_path.strip():
         raise ValueError("shared_base_path must be a non-empty path")
     base_path = shared_base_path.rstrip("/")
-    repository = SharedJsonRepository(shared_backend, lock_factory)
+    # One snapshot is as long as the library: the document limit follows the record limit.
+    repository = SharedJsonRepository(
+        shared_backend, lock_factory, max_bytes=document_limit_bytes(max_records),
+    )
     catalog = SnapshotCatalog(repository, shared_backend, base_path, max_records=max_records)
-    transaction_store = TransactionStore(repository, base_path, max_records=max_records)
     coordinator = SharedOperationCoordinator(
         shared_backend,
         lock_factory,
         base_path + "/transactions/active-operation.json",
+    )
+    transaction_store = TransactionStore(
+        repository, base_path, max_records=max_records, backend=shared_backend,
+        active_session_id=coordinator.active_session_id,
     )
     recovery = RecoveryRunner(
         kodi,

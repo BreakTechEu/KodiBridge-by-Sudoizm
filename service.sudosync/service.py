@@ -897,6 +897,26 @@ def _is_playing_video():
         return False
 
 
+# How often the files of old transactions are looked for (the store itself
+# prunes at most once an hour).
+PRUNE_INTERVAL_SECONDS = 3600
+
+
+def _prune_old_transactions(v2_runtime, now):
+    """Remove backups and journals of transactions older than the retention. Never fails the loop."""
+    prune = getattr(getattr(v2_runtime, "transaction_store", None), "prune_old_sessions", None)
+    if not callable(prune):
+        return
+    try:
+        summary = prune(now_epoch=now)
+    except Exception as exc:
+        log("Old transaction files not removed: {}".format(exc), xbmc.LOGWARNING)
+        return
+    if isinstance(summary, dict) and summary.get("deleted_sessions"):
+        log("Removed the files of {} transaction(s) older than the retention ({} file(s)).".format(
+            summary.get("deleted_sessions"), summary.get("deleted_files")), xbmc.LOGINFO)
+
+
 def run_service_guarded(service_guard, runner):
     """Execute runner while holding service_guard, guaranteeing release in finally."""
     try:
@@ -957,6 +977,7 @@ def _run_service_loop():
                 ProcessLocalLockFactory,
                 build_kodi_v2_runtime,
             )
+            from resources.lib.sudosync_v2.storage import document_limit_bytes
             from resources.lib.sudosync_core import _addon_profile_path, _NFO_ID_CACHE
 
             cache_file = os.path.join(_addon_profile_path(), "nfo_id_cache.json")
@@ -966,7 +987,8 @@ def _run_service_loop():
 
             v2_runtime = build_kodi_v2_runtime(
                 xbmc.executeJSONRPC,
-                KodiVFSBackend(),
+                # Snapshots and backups may be as long as the library allows.
+                KodiVFSBackend(max_bytes=document_limit_bytes()),
                 settings["base_path"],
                 ProcessLocalLockFactory(),
                 get_or_create_client_id(),
@@ -1010,6 +1032,7 @@ def _run_service_loop():
         last_snapshot = 0.0
         last_live_poll = 0.0
         last_lease_refresh = 0.0
+        last_prune = 0.0
         live_retry_not_before = 0.0
         # dirty_seq already covered by a snapshot published during playback.
         playback_published_seq = -1
@@ -1371,6 +1394,10 @@ def _run_service_loop():
                             monitor.scan_refresh_pending = False
                             monitor.playback_dirty = False
                             monitor.user_update_dirty = False
+
+                if (now - last_prune) >= 3600 and not _is_playing_video():
+                    last_prune = now
+                    _prune_old_transactions(v2_runtime, now)
 
                 if settings.get("check_updates", True) and not _is_playing_video():
                     try:

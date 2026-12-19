@@ -20,6 +20,27 @@ class RepositoryError(IOError):
     """Shared storage could not safely read or write a document."""
 
 
+# Smallest limit of one shared JSON document. Configuration, markers and the
+# journals of small transactions stay within it, as in every version before
+# 2.5.0.
+MIN_DOCUMENT_BYTES = 8 * 1024 * 1024
+# Upper bound of one library record (about 1 KiB in a snapshot, up to about
+# 2 KiB in a transaction journal), both stored with indentation.
+MAX_BYTES_PER_RECORD = 4096
+
+
+def document_limit_bytes(max_records=None):
+    """Byte limit of one shared JSON document for a library of up to ``max_records`` items.
+
+    A snapshot and its backup are as long as the library. Until 2.5.0 the
+    limit was a fixed 8 MiB whatever the record limit said, so a library of
+    more than about 8,900 items could not be published or backed up at all.
+    """
+    if type(max_records) is not int or max_records < 1:
+        return MIN_DOCUMENT_BYTES
+    return max(MIN_DOCUMENT_BYTES, max_records * MAX_BYTES_PER_RECORD)
+
+
 def _reject_constant(value):
     raise ValueError("non-standard JSON constant: " + value)
 

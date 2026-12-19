@@ -163,6 +163,13 @@ class SharedOperationCoordinator(object):
             state = "owned_recovery" if marker["client_id"] == client_id else "blocked"
             return {"state": state, "marker": dict(marker)}
 
+    def active_session_id(self):
+        """Session ID of the unfinished shared operation, or None. Read-only."""
+        with self._lock_factory(self._marker_path):
+            if not self._backend.exists(self._marker_path):
+                return None
+            return self._read_marker()["session_id"]
+
     def resume_owned(self, client_id, session_id):
         """Return the existing session token only to its original Kodi client.
 

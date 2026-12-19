@@ -1,0 +1,4 @@
+# The add-on is edited on Windows, Linux and Android hosts and shipped in a
+# ZIP: one line ending everywhere, so two builds of one commit are identical.
+* text=auto eol=lf
+*.png binary
