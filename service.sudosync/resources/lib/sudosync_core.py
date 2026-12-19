@@ -2159,6 +2159,17 @@ def _bytes_of(raw):
 
 
 def rollback_sudosync_ids(manifest_path=None):
+    # A rollback renames .nfo files like an assignment does, so it takes the
+    # same lock and never overlaps an assignment running here or in another Kodi.
+    if not _acquire_assign_ids_lock():
+        raise RuntimeError(tr(32142))
+    try:
+        return _rollback_sudosync_ids_locked(manifest_path)
+    finally:
+        _release_assign_ids_lock()
+
+
+def _rollback_sudosync_ids_locked(manifest_path=None):
     if not manifest_path:
         manifest_path = os.path.join(_addon_profile_path(), "assign_ids_manifest.json")
     if not xbmcvfs.exists(manifest_path):
@@ -2232,6 +2243,11 @@ def rollback_sudosync_ids(manifest_path=None):
                 already += 1
                 _mark_done(entry)
                 continue
+        elif state in ("pending", "failed") and is_created and not _vfs_exists(best_path):
+            # The assignment stopped before the new .nfo was written.
+            already += 1
+            _mark_done(entry)
+            continue
 
         if is_created:
             if not _vfs_exists(best_path):
@@ -3108,19 +3124,17 @@ def _acquire_assign_ids_lock(base_path=None, auto_mode=False, s=None):
     now = datetime.now(timezone.utc).timestamp()
     local_path = os.path.join(_addon_profile_path(), "assign_ids.lock")
 
-    # Check local lock file for active or orphaned state
+    # A lock file that does not belong to a running assignment was left by an
+    # interrupted one. Remove it whatever it says (unlocked, damaged, older
+    # than 1800 s or written by a Kodi that no longer runs): a file that stays
+    # here would make every later os.O_EXCL attempt fail.
     local_data = _read_local_json(local_path)
-    if isinstance(local_data, dict) and local_data.get("locked"):
-        if _local_assign_lock_is_live(local_data, now):
-            return False
-        try:
-            lock_ts = float(local_data.get("timestamp") or 0.0)
-        except (TypeError, ValueError):
-            lock_ts = 0.0
-        if lock_ts > 0.0:
-            log("Znaleziono osieroconą blokadę assign_ids.lock (starsza niż 1800 s albo po przerwanej "
-                "pracy Kodi). Usuwanie...", xbmc.LOGWARNING)
-            _remove_assign_ids_lock_file(local_path)
+    if _local_assign_lock_is_live(local_data, now):
+        return False
+    if local_data is not None or os.path.exists(local_path):
+        log("Znaleziono osieroconą blokadę assign_ids.lock (uszkodzona, odblokowana, starsza niż 1800 s "
+            "albo po przerwanej pracy Kodi). Usuwanie...", xbmc.LOGWARNING)
+        _remove_assign_ids_lock_file(local_path)
 
     client_id = get_or_create_client_id()
     lock_payload = {
@@ -3382,6 +3396,9 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
             "fatal_error": "",
         }
 
+        # Serial for backups that must not replace an existing .nfo.bak.
+        backup_stamp = re.sub(r"[^0-9]", "", str(manifest["generated_at"] or ""))[:14] or uuid.uuid4().hex[:12]
+
         def _write_manifest():
             manifest["modified_movies"] = modified_movies
             manifest["modified_episodes"] = modified_episodes
@@ -3393,18 +3410,36 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
             manifest_path = os.path.join(_addon_profile_path(), "assign_ids_manifest.json")
             sudosync_manifest_path = os.path.join(_addon_profile_path(), "sudosync_id_manifest.json")
             if silent or not auto_mode or manifest["modified"] or manifest["errors"]:
+                saved = True
                 try:
                     _write_local_json(manifest_path, manifest)
                 except Exception:
-                    pass
+                    saved = False
                 try:
                     _write_local_json(sudosync_manifest_path, manifest)
                 except Exception:
-                    pass
+                    saved = False
+                return saved
+            return True
+
+        def _backup_path(best_path):
+            # Never replace an earlier backup (the user's own or one made by an
+            # earlier assignment or repair): continue with a numbered name.
+            candidate = best_path + ".bak"
+            serial = 0
+            while _vfs_exists(candidate):
+                serial += 1
+                suffix = backup_stamp if serial == 1 else "{}-{}".format(backup_stamp, serial)
+                candidate = "{}.assign-{}.bak".format(best_path, suffix)
+            return candidate
 
         _write_manifest()
         last_lock_touch = time.monotonic()
         assigned_files = []
+
+        def _report_error(best_path, exc):
+            manifest["errors"].append({"file": best_path, "error": str(exc)})
+            _write_manifest()
 
         def _process_item(item, kind):
             nonlocal last_number, last_lock_touch
@@ -3471,12 +3506,31 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                     new_raw = raw[:pos] + insert + raw[pos:]
                     new_raw_bytes = bytes(new_raw)
 
-                    bak_path = best_path + ".bak"
+                    bak_path = _backup_path(best_path)
                     new_path = best_path + ".new"
+                    record = {
+                        "file": best_path,
+                        "backup": bak_path,
+                        "action": "modified",
+                        "created": False,
+                        "state": "pending",
+                        "type": kind,
+                        "sudosync_id": full_id,
+                        "content_sha256": hashlib.sha256(new_raw_bytes).hexdigest(),
+                        "original_sha256": hashlib.sha256(bytes(raw)).hexdigest(),
+                        "title": item.get("title"),
+                    }
+
+                    # The rollback record reaches the disk before the .nfo changes.
+                    manifest["modified"].append(record)
+                    if not _write_manifest():
+                        manifest["modified"].remove(record)
+                        _report_error(best_path, IOError(
+                            "Cannot save the assignment report {}; the file was left unchanged.".format(
+                                ASSIGN_IDS_MANIFEST_NAME)))
+                        return False, False
 
                     _write_vfs_bytes(new_path, new_raw)
-                    if _vfs_exists(bak_path):
-                        _vfs_delete(bak_path)
 
                     success_bak = _vfs_rename(best_path, bak_path)
                     if not success_bak:
@@ -3484,6 +3538,9 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                             mask_vfs_credentials(best_path)), xbmc.LOGWARNING)
                         if _vfs_exists(new_path):
                             _vfs_delete(new_path)
+                        # The .nfo is unchanged: nothing to roll back.
+                        manifest["modified"].remove(record)
+                        _write_manifest()
                         return False, False
 
                     success_new = _vfs_rename(new_path, best_path)
@@ -3493,58 +3550,61 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                         if not restored:
                             # Keep the .new file as well: together with .bak it
                             # holds everything needed to put the .nfo back by hand.
+                            # The record stays "pending": a rollback puts the .nfo back.
                             log("Nie udało się podmienić ani przywrócić pliku .nfo: {} — oryginał został w {}".format(
                                 mask_vfs_credentials(best_path), mask_vfs_credentials(bak_path)), xbmc.LOGERROR)
-                        elif _vfs_exists(new_path):
-                            _vfs_delete(new_path)
+                        else:
+                            if _vfs_exists(new_path):
+                                _vfs_delete(new_path)
+                            manifest["modified"].remove(record)
+                            _write_manifest()
                         return False, False
 
                     if _vfs_exists(new_path):
                         _vfs_delete(new_path)
 
+                    record["state"] = "done"
                     item.setdefault("ids", {})["sudosync"] = full_id
                     _refresh_item(item, kind)
-                    manifest["modified"].append({
-                        "file": best_path,
-                        "backup": bak_path,
-                        "action": "modified",
-                        "created": False,
-                        "type": kind,
-                        "sudosync_id": full_id,
-                        "content_sha256": hashlib.sha256(new_raw_bytes).hexdigest(),
-                        "original_sha256": hashlib.sha256(bytes(raw)).hexdigest(),
-                        "title": item.get("title"),
-                    })
                     _write_manifest()
                     return True, False
                 except Exception as exc:
-                    manifest["errors"].append({"file": best_path, "error": str(exc)})
-                    _write_manifest()
+                    _report_error(best_path, exc)
                     return False, False
             else:
                 full_id = new_kodibridge_id()
                 raw_title = item.get("title") or item.get("originaltitle") or tr(32382)
                 xml_content = _build_created_nfo_xml(kind, raw_title, full_id)
                 xml_bytes = xml_content.encode("utf-8")
+                record = {
+                    "file": best_path,
+                    "backup": None,
+                    "action": "created",
+                    "created": True,
+                    "state": "pending",
+                    "type": kind,
+                    "sudosync_id": full_id,
+                    "content_sha256": hashlib.sha256(xml_bytes).hexdigest(),
+                    "title": raw_title,
+                }
+
+                # The rollback record reaches the disk before the .nfo is written.
+                manifest["modified"].append(record)
+                if not _write_manifest():
+                    manifest["modified"].remove(record)
+                    _report_error(best_path, IOError(
+                        "Cannot save the assignment report {}; the file was not created.".format(
+                            ASSIGN_IDS_MANIFEST_NAME)))
+                    return False, False
                 try:
                     _write_vfs_bytes(best_path, xml_content)
+                    record["state"] = "done"
                     item.setdefault("ids", {})["sudosync"] = full_id
                     _refresh_item(item, kind)
-                    manifest["modified"].append({
-                        "file": best_path,
-                        "backup": None,
-                        "action": "created",
-                        "created": True,
-                        "type": kind,
-                        "sudosync_id": full_id,
-                        "content_sha256": hashlib.sha256(xml_bytes).hexdigest(),
-                        "title": raw_title,
-                    })
                     _write_manifest()
                     return True, False
                 except Exception as exc:
-                    manifest["errors"].append({"file": best_path, "error": str(exc)})
-                    _write_manifest()
+                    _report_error(best_path, exc)
                     return False, False
 
         aborted = False

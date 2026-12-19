@@ -303,6 +303,7 @@ def repair_ids_dialog():
 def rollback_ids_dialog():
     """Settings action: undo the last KodiBridge ID assignment or duplicate repair."""
     from resources.lib.sudosync_core import (
+        is_assign_ids_lock_busy,
         latest_rollback_manifests,
         publish_kodibridge_id_change,
         renumbered_pairs_from_manifest,
@@ -312,6 +313,10 @@ def rollback_ids_dialog():
     manifests = latest_rollback_manifests()
     if not manifests:
         xbmcgui.Dialog().ok("KodiBridge", tr(32152))
+        return
+    if is_assign_ids_lock_busy():
+        # An assignment is running and changes the same .nfo files.
+        xbmcgui.Dialog().ok("KodiBridge", tr(32142))
         return
     choice_labels = {"assign": 32153, "repair": 32154}
     confirm_texts = {"assign": 32155, "repair": 32156}

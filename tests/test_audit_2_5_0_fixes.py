@@ -9,7 +9,9 @@
 """Regression tests for the 2.5.0 code-audit fixes."""
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -25,8 +27,10 @@ for _path in (REPO_ROOT, os.path.join(REPO_ROOT, "service.sudosync")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import default as default_module  # noqa: E402
 import service as sudosync_service  # noqa: E402
 from resources.lib import sudosync_bootstrap as bootstrap  # noqa: E402
+from resources.lib import sudosync_core as sudosync_core  # noqa: E402
 from resources.lib.sudosync_i18n import tr  # noqa: E402
 from resources.lib.sudosync_v2.kodi_rpc import KodiRpcError, OperationAborted  # noqa: E402
 from resources.lib.sudosync_v2.runtime import ProcessLocalLockFactory, build_v2_runtime  # noqa: E402
@@ -38,6 +42,7 @@ from resources.lib.sudosync_v2.transaction import TransactionError  # noqa: E402
 from resources.lib.sudosync_v2.transaction_store import (  # noqa: E402
     PROGRESS_FORMAT, TransactionStore, TransactionStoreError,
 )
+from tests.test_audit_v2_service_and_rollback import VirtualXbmcVfs  # noqa: E402
 from tests.test_sudosync_v2_runtime import InMemorySharedBackend, Lock as NoopLock  # noqa: E402
 
 CLIENT_A = "12345678-1234-4234-8234-123456789012"
@@ -620,6 +625,226 @@ class TestServiceWithoutTheSharedFolder(unittest.TestCase):
         dialog.notification.assert_called_once()
         self.assertEqual(dialog.notification.call_args[0][1], tr(32216))
         mocks[12].assert_called_once()
+
+
+ID_BASE = "smb://nas/Wideo/.KodiBridge"
+ID_NAS_LOCK = ID_BASE + "/system/assign_ids.lock"
+NFO = "smb://nas/Wideo/Filmy/DomoweWideo.nfo"
+CREATED_NFO = "smb://nas/Wideo/Filmy/Nowe.nfo"
+ORIGINAL_NFO = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b"<movie>\n"
+    b"  <title>Domowe Wideo</title>\n"
+    b"</movie>\n"
+)
+MOVIE = {"title": "Domowe Wideo", "file": "smb://nas/Wideo/Filmy/DomoweWideo.mkv", "ids": {}, "local": {"movieid": 1}}
+
+
+class _IdToolsVfs(VirtualXbmcVfs):
+    """xbmcvfs of the KodiBridge ID tools: the share in memory, the addon profile on disk."""
+
+    def __init__(self):
+        super(_IdToolsVfs, self).__init__()
+        self.on_rename = None
+
+    def exists(self, path):
+        return os.path.exists(path) or super(_IdToolsVfs, self).exists(path)
+
+    def File(self, path, mode="r"):
+        return self.make_file(path, mode)
+
+    def rename(self, src, dst):
+        if self.on_rename is not None:
+            self.on_rename(src, dst)
+        return super(_IdToolsVfs, self).rename(src, dst)
+
+
+class TestIdAssignmentLockAndManifest(unittest.TestCase):
+    """KodiBridge ID tools: the lock of a rollback and the rollback record of an assignment."""
+
+    def setUp(self):
+        self.vfs = _IdToolsVfs()
+        self.profile = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.profile, True)
+        self.local_lock = os.path.join(self.profile, "assign_ids.lock")
+        self.manifest_path = os.path.join(self.profile, "assign_ids_manifest.json")
+        for patcher in (
+            patch.object(sudosync_core, "xbmcvfs", self.vfs),
+            patch.object(sudosync_core, "_addon_profile_path", return_value=self.profile),
+            patch.object(sudosync_core, "get_or_create_client_id", return_value="this-kodi"),
+            patch.object(sudosync_core, "_ASSIGN_IDS_LOCK_HELD", False),
+            patch.object(sudosync_core, "addon_settings",
+                         return_value={"sudosync_id_enabled": True, "base_path": ID_BASE}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _assign(self, nfo):
+        with patch.object(sudosync_core, "collect_library", return_value=([deepcopy(MOVIE)], [])), \
+                patch.object(sudosync_core, "_find_best_nfo", return_value=(nfo, False, False)), \
+                patch.object(sudosync_core, "rpc", return_value={}):
+            return sudosync_core.assign_sudosync_ids(show_notification=False, base_path=ID_BASE)
+
+    def _manifest(self):
+        with open(self.manifest_path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_damaged_local_lock_does_not_block(self):
+        # Until 2.5.0 a lock file that could not be parsed (Kodi killed while it
+        # was rewritten) or one left unlocked stayed for good: every assignment
+        # answered "already running", and the service, seeing no busy lock,
+        # collected the library again in every cycle.
+        for content in ('{"locked": true, "times', '{"locked": false, "timestamp": 0.0}', ""):
+            with open(self.local_lock, "w") as handle:
+                handle.write(content)
+            self.assertFalse(sudosync_core.is_assign_ids_lock_busy(ID_BASE), content)
+            self.assertTrue(sudosync_core._acquire_assign_ids_lock(base_path=ID_BASE), content)
+            sudosync_core._release_assign_ids_lock(base_path=ID_BASE)
+
+    def test_rollback_refuses_while_another_kodi_assigns(self):
+        self.vfs.files[NFO] = ORIGINAL_NFO
+        result = self._assign(NFO)
+        sudosync_core._write_vfs_json(
+            ID_NAS_LOCK, {"locked": True, "timestamp": time.time(), "pid": 1, "client_id": "other-kodi"})
+        with self.assertRaises(RuntimeError) as raised:
+            sudosync_core.rollback_sudosync_ids(result["manifest_path"])
+        self.assertEqual(str(raised.exception), tr(32142))
+        # Nothing was touched: the .nfo still carries the ID, the other Kodi keeps its lock.
+        self.assertIn(b'type="kodibridge"', self.vfs.files[NFO])
+        self.assertTrue(self.vfs.exists(ID_NAS_LOCK))
+        self.assertFalse(os.path.exists(self.local_lock))
+
+        self.vfs.delete(ID_NAS_LOCK)  # the other Kodi is done
+        rollback = sudosync_core.rollback_sudosync_ids(result["manifest_path"])
+        self.assertEqual((rollback["rolled_back"], rollback["errors"]), (1, 0))
+        self.assertEqual(self.vfs.files[NFO], ORIGINAL_NFO)
+
+    def test_rollback_holds_the_assignment_lock(self):
+        # Until 2.5.0 the rollback renamed .nfo files with no lock, so it could
+        # interleave with an assignment running in this or another Kodi.
+        self.vfs.files[NFO] = ORIGINAL_NFO
+        result = self._assign(NFO)
+        during = {}
+        restore_original = sudosync_core._safe_restore_modified_nfo
+
+        def restore(bak_path, target_path):
+            during["busy"] = sudosync_core.is_assign_ids_lock_busy(ID_BASE)
+            during["nas_owner"] = sudosync_core._read_vfs_json(ID_NAS_LOCK).get("client_id")
+            return restore_original(bak_path, target_path)
+
+        with patch.object(sudosync_core, "_safe_restore_modified_nfo", side_effect=restore):
+            rollback = sudosync_core.rollback_sudosync_ids(result["manifest_path"])
+        self.assertEqual((rollback["rolled_back"], rollback["errors"]), (1, 0))
+        self.assertTrue(during["busy"])
+        self.assertEqual(during["nas_owner"], "this-kodi")
+        self.assertFalse(sudosync_core._ASSIGN_IDS_LOCK_HELD)
+        self.assertFalse(self.vfs.exists(ID_NAS_LOCK))
+        self.assertFalse(os.path.exists(self.local_lock))
+
+    def test_record_is_on_disk_before_the_nfo_changes(self):
+        # Until 2.5.0 the rollback record was written after the change: a Kodi
+        # stopped in between left an .nfo with a new ID and nothing to roll back.
+        self.vfs.files[NFO] = ORIGINAL_NFO
+        seen = []
+
+        def on_rename(src, dst):
+            if dst == NFO + ".bak":
+                seen.append(self._manifest()["modified"])
+
+        self.vfs.on_rename = on_rename
+        result = self._assign(NFO)
+        self.assertEqual(result["movies"], 1)
+        # When the original .nfo was moved away, the disk already knew how to put it back.
+        self.assertEqual(len(seen), 1)
+        record = seen[0][0]
+        self.assertEqual((record["file"], record["backup"], record["state"]), (NFO, NFO + ".bak", "pending"))
+        self.assertEqual(self._manifest()["modified"][0]["state"], "done")
+
+    def test_assignment_stopped_between_the_renames_is_rolled_back(self):
+        self.vfs.files[NFO] = ORIGINAL_NFO
+
+        def on_rename(src, dst):
+            if src == NFO + ".new":
+                raise RuntimeError("Kodi was stopped")
+
+        self.vfs.on_rename = on_rename
+        self.assertEqual(self._assign(NFO)["movies"], 0)
+        # No .nfo, the original in the backup, the record written before the change.
+        self.assertFalse(self.vfs.exists(NFO))
+        self.assertEqual(self.vfs.files[NFO + ".bak"], ORIGINAL_NFO)
+        self.assertEqual(self._manifest()["modified"][0]["state"], "pending")
+
+        rollback = sudosync_core.rollback_sudosync_ids(self.manifest_path)
+        self.assertEqual((rollback["rolled_back"], rollback["errors"]), (1, 0))
+        self.assertEqual(self.vfs.files[NFO], ORIGINAL_NFO)
+        self.assertFalse(self.vfs.exists(NFO + ".bak"))
+
+    def test_existing_backup_is_kept(self):
+        # Until 2.5.0 the assignment deleted an .nfo.bak found next to the .nfo.
+        user_backup = b"<movie><title>Starsza kopia uzytkownika</title></movie>"
+        self.vfs.files[NFO] = ORIGINAL_NFO
+        self.vfs.files[NFO + ".bak"] = user_backup
+        result = self._assign(NFO)
+        self.assertEqual(result["movies"], 1)
+        self.assertEqual(self.vfs.files[NFO + ".bak"], user_backup)
+        made = [path for path in self.vfs.files if path.startswith(NFO + ".assign-")]
+        self.assertEqual(len(made), 1)
+        self.assertEqual(self.vfs.files[made[0]], ORIGINAL_NFO)
+
+        rollback = sudosync_core.rollback_sudosync_ids(result["manifest_path"])
+        self.assertEqual((rollback["rolled_back"], rollback["errors"]), (1, 0))
+        self.assertEqual(self.vfs.files[NFO], ORIGINAL_NFO)
+        self.assertEqual(self.vfs.files[NFO + ".bak"], user_backup)
+
+    def test_created_nfo_is_recorded_before_it_is_written(self):
+        seen = []
+        write_original = sudosync_core._write_vfs_bytes
+
+        def write(path, payload):
+            if path == CREATED_NFO:
+                seen.append(self._manifest()["modified"])
+            return write_original(path, payload)
+
+        with patch.object(sudosync_core, "_write_vfs_bytes", side_effect=write):
+            result = self._assign(CREATED_NFO)
+        self.assertEqual(result["movies"], 1)
+        record = seen[0][0]
+        self.assertEqual((record["file"], record["action"], record["state"]), (CREATED_NFO, "created", "pending"))
+
+    def test_created_nfo_that_was_never_written(self):
+        write_original = sudosync_core._write_vfs_bytes
+
+        def write(path, payload):
+            if path == CREATED_NFO:
+                raise IOError("share offline")
+            return write_original(path, payload)
+
+        with patch.object(sudosync_core, "_write_vfs_bytes", side_effect=write):
+            result = self._assign(CREATED_NFO)
+        # The write failed: the report keeps the pending record (a rollback decides by the file
+        # itself) and lists the error.
+        self.assertEqual(result["movies"], 0)
+        manifest = self._manifest()
+        self.assertEqual((len(manifest["modified"]), manifest["modified"][0]["state"]), (1, "pending"))
+        self.assertEqual(len(manifest["errors"]), 1)
+
+        # Until 2.5.0 the rollback reported a created file that was never written as an error.
+        rollback = sudosync_core.rollback_sudosync_ids(result["manifest_path"])
+        self.assertEqual((rollback["rolled_back"], rollback["already_rolled_back"], rollback["errors"]), (0, 1, 0))
+
+    def test_rollback_dialog_explains_a_running_assignment(self):
+        dialog = MagicMock()
+        with patch.object(sudosync_core, "latest_rollback_manifests",
+                          return_value=[("assign", self.manifest_path, "2026-12-19T10:00:00.000Z")]), \
+                patch.object(sudosync_core, "is_assign_ids_lock_busy", return_value=True), \
+                patch.object(sudosync_core, "rollback_sudosync_ids") as rollback, \
+                patch.object(default_module.xbmcgui, "Dialog", return_value=dialog):
+            default_module.rollback_ids_dialog()
+        # Asked before the confirmation, not after it with an error.
+        rollback.assert_not_called()
+        dialog.yesno.assert_not_called()
+        dialog.ok.assert_called_once()
+        self.assertEqual(dialog.ok.call_args[0][1], default_module.tr(32142))
 
 
 if __name__ == "__main__":

@@ -227,11 +227,14 @@ class LegacyStateIsIgnoredTests(unittest.TestCase):
             self.assertNotIn("sudosync", adapter.get_movies()[0]["uniqueid"])
             with patch.object(sudosync_core.xbmcvfs, "exists", return_value=True), \
                     patch.object(sudosync_core, "_read_local_json",
-                                 return_value={"modified": [], "generated_at": "x"}):
+                                 return_value={"modified": [], "generated_at": "x"}), \
+                    patch.object(sudosync_core, "_addon_profile_path", return_value=temp_dir), \
+                    patch.object(sudosync_core, "get_or_create_client_id", return_value="client-A"):
                 with self.assertRaises(RuntimeError):
+                    # The rollback takes the assignment lock, then reads the manifest.
                     sudosync_core.rollback_sudosync_ids(manifest)
-                with patch.object(sudosync_core, "_addon_profile_path", return_value=temp_dir):
-                    self.assertEqual(sudosync_core.latest_rollback_manifests(), [])
+                self.assertFalse(os.path.exists(os.path.join(temp_dir, "assign_ids.lock")))
+                self.assertEqual(sudosync_core.latest_rollback_manifests(), [])
 
     def test_core_reader_ignores_legacy_type(self):
         raw = _nfo(("sudosync", "DOM-000001"), ("imdb", "tt1")).encode("utf-8")
