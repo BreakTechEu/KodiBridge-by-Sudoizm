@@ -1367,5 +1367,184 @@ class TestUnreadableRecord(unittest.TestCase):
         self.assertEqual(str(raised.exception), "userrating must be empty or an integer from 1 to 10 (movie 5 'Film')")
 
 
+PEER_B = "22345678-1234-4234-8234-123456789012"
+SHARED = "smb://nas/Media/.KodiBridge"
+
+
+class TwoMoviesKodi(object):
+    """A Kodi with two movies; the write to one of them can be made to fail."""
+
+    def __init__(self, playcounts):
+        self.playcounts = dict(playcounts)
+        self.playing = False
+        self.fail_movie_id = None
+        self.writes = []
+
+    def _item(self, movie_id, imdb):
+        return {"movieid": movie_id, "title": "Movie " + str(movie_id), "imdbnumber": imdb,
+                "uniqueid": {"imdb": imdb}, "playcount": self.playcounts[movie_id], "lastplayed": "",
+                "resume": {"position": 0.0, "total": 0.0}, "userrating": 0}
+
+    def is_video_playing(self):
+        return self.playing
+
+    def get_movies(self):
+        return [self._item(10, "tt0000010"), self._item(20, "tt0000020")]
+
+    def get_episodes(self):
+        return []
+
+    def get_movie_details(self, movie_id):
+        return next(item for item in self.get_movies() if item["movieid"] == movie_id)
+
+    def get_episode_details(self, episode_id):
+        raise AssertionError("no episodes")
+
+    def set_movie_details(self, movie_id, changes):
+        if movie_id == self.fail_movie_id:
+            raise IOError("Kodi stopped")
+        self.writes.append((movie_id, dict(changes)))
+        self.playcounts[movie_id] = changes.get("playcount", self.playcounts[movie_id])
+        return "OK"
+
+    def set_episode_details(self, episode_id, changes):
+        raise AssertionError("no episodes")
+
+
+class TestRecoveredWritesKeepTheirVersions(unittest.TestCase):
+    """A transaction that had to be recovered published nothing: its writes must not come back as fresh local edits."""
+
+    def setUp(self):
+        self.backend = InMemorySharedBackend()
+        locks = ProcessLocalLockFactory()
+        self.kodi_a = TwoMoviesKodi({10: 0, 20: 0})
+        self.kodi_b = TwoMoviesKodi({10: 0, 20: 0})
+        self.a = build_v2_runtime(self.kodi_a, self.backend, SHARED, locks, CLIENT_UUID, "Salon")
+        self.b = build_v2_runtime(self.kodi_b, self.backend, SHARED, locks, PEER_B, "Sypialnia")
+        self.assertEqual(self.a.sync_cycle()["status"], "no_changes")
+        self.assertEqual(self.b.sync_cycle()["status"], "no_changes")
+
+    def _published(self, runtime, client_id):
+        return runtime.catalog.load(client_id)["movies"]
+
+    def test_change_on_another_kodi_made_while_the_transaction_waited_for_recovery_wins(self):
+        # The user on B watched both films: playcount 1 and 3, version (1, 1).
+        self.kodi_b.playcounts.update({10: 1, 20: 3})
+        published = self.b.sync_cycle()
+        self.assertEqual((published["status"], published["published_snapshot_path"] is not None), ("no_changes", True))
+
+        # A applies both; Kodi stops at the second write. The transaction needs a recovery.
+        self.kodi_a.fail_movie_id = 20
+        with self.assertRaisesRegex(TransactionError, "partial write"):
+            self.a.sync_cycle()
+        self.assertEqual(self.kodi_a.playcounts, {10: 1, 20: 0})
+
+        # Meanwhile the user on B marks the first film as unwatched and B publishes it during playback.
+        self.kodi_b.playcounts[10] = 0
+        self.kodi_b.playing = True
+        self.assertEqual(self.b.publish_local_snapshot()["status"], "published")
+
+        # A recovers and synchronizes.
+        self.kodi_a.fail_movie_id = None
+        result = self.a.sync_cycle()
+        self.assertEqual(result["status"], "committed")
+        self.assertEqual(result["recovery"]["status"], "recovered")
+        self.assertEqual([entry["kodi_id"] for entry in result["recovery"]["applied"]], [10, 20])
+        # Until 2.5.0 A published the recovered playcount 1 as its own edit with a clock newer than B's
+        # reset, and B then got the film marked watched again.
+        self.assertEqual(self.kodi_a.playcounts, {10: 0, 20: 3})
+        versions = {movie["ids"]["imdb"]: movie["versions"]["playcount"] for movie in self._published(self.a, CLIENT_UUID)}
+        self.assertEqual(versions["tt0000010"], {"lc": 2, "seq": 2, "client_id": PEER_B})
+        self.assertEqual(versions["tt0000020"], {"lc": 1, "seq": 1, "client_id": PEER_B})
+        self.kodi_b.playing = False
+        self.assertEqual(self.b.sync_cycle()["status"], "no_changes")
+        self.assertEqual(self.kodi_b.playcounts, {10: 0, 20: 3})
+
+    def test_recovered_writes_are_not_published_as_local_edits_from_playback_either(self):
+        self.kodi_b.playcounts.update({10: 1, 20: 3})
+        self.b.sync_cycle()
+        self.kodi_a.fail_movie_id = 20
+        with self.assertRaises(TransactionError):
+            self.a.sync_cycle()
+        before = dict(self.backend.files)
+
+        # Until 2.5.0 the playback publish wrote playcount 1 to the share as a fresh edit of A.
+        self.kodi_a.playing = True
+        result = self.a.publish_local_snapshot()
+        self.assertEqual((result["status"], result["reason"]), ("deferred", "recovery_pending"))
+        self.assertEqual(self.backend.files, before)
+
+        # After playback the regular cycle recovers the transaction and versions the writes correctly.
+        self.kodi_a.playing = False
+        self.kodi_a.fail_movie_id = None
+        recovered = self.a.sync_cycle()
+        # Recovery itself applied what was missing: there is nothing left for the plan.
+        self.assertEqual((recovered["status"], recovered["recovery"]["status"]), ("no_changes", "recovered"))
+        self.assertIsNotNone(recovered["published_snapshot_path"])
+        self.assertEqual(self.kodi_a.playcounts, {10: 1, 20: 3})
+        versions = {movie["ids"]["imdb"]: movie["versions"]["playcount"] for movie in self._published(self.a, CLIENT_UUID)}
+        self.assertEqual(versions, {
+            "tt0000010": {"lc": 1, "seq": 1, "client_id": PEER_B},
+            "tt0000020": {"lc": 1, "seq": 1, "client_id": PEER_B},
+        })
+        # Nothing is pending any more: a later snapshot is not touched by it.
+        self.assertEqual(self.a.recovered.pending(), [])
+
+    def test_own_edit_made_after_the_recovery_is_still_a_local_edit(self):
+        self.kodi_b.playcounts.update({10: 1, 20: 3})
+        self.b.sync_cycle()
+        self.kodi_a.fail_movie_id = 20
+        with self.assertRaises(TransactionError):
+            self.a.sync_cycle()
+        self.kodi_a.fail_movie_id = None
+        # The user on A watched the first film further before the recovery ran.
+        self.kodi_a.playcounts[10] = 5
+        result = self.a.sync_cycle()
+        self.assertEqual(result["recovery"]["superseded"], [{"type": "movie", "kodi_id": 10, "reason": "changed_after_verification"}])
+        versions = {movie["ids"]["imdb"]: movie["versions"]["playcount"] for movie in self._published(self.a, CLIENT_UUID)}
+        self.assertEqual(versions["tt0000010"]["client_id"], CLIENT_UUID)
+        self.assertGreater(versions["tt0000010"]["lc"], 1)
+        self.assertEqual(versions["tt0000020"], {"lc": 1, "seq": 1, "client_id": PEER_B})
+        self.assertEqual(self.kodi_a.playcounts, {10: 5, 20: 3})
+
+    def test_journal_and_recovery_report_the_planned_versions(self):
+        from resources.lib.sudosync_v2.planning import adopt_recovered_versions
+        from resources.lib.sudosync_v2.recovery import RecoveredWrites
+        from resources.lib.sudosync_v2.transaction import TransactionRunner
+        applied = [{"type": "movie", "kodi_id": 10, "identity": ["imdb:tt0000010"],
+                    "changes": {"playcount": 2}, "target_versions": {"playcount": {"lc": 4, "seq": 1, "client_id": PEER_B}}}]
+        movie = {"movieid": 10, "imdbnumber": "tt0000010", "uniqueid": {"imdb": "tt0000010"}, "playcount": 2,
+                 "lastplayed": "", "resume": {"position": 0.0, "total": 0.0}, "userrating": 0}
+        snapshot = build_snapshot([movie], [], CLIENT_UUID, "Salon")
+        snapshot["movies"][0]["versions"]["playcount"] = {"lc": 9, "seq": 1, "client_id": CLIENT_UUID}
+        self.assertEqual(adopt_recovered_versions(snapshot, applied), 1)
+        self.assertEqual(snapshot["movies"][0]["versions"]["playcount"], applied[0]["target_versions"]["playcount"])
+        # Adopted once: a second run changes nothing; another film is not found and left alone.
+        self.assertEqual(adopt_recovered_versions(snapshot, applied), 0)
+        self.assertEqual(adopt_recovered_versions(snapshot, [dict(applied[0], kodi_id=99, identity=["imdb:tt9"])]), 0)
+        # A value the user has changed since is not passed off as the recovered write.
+        movie["playcount"] = 7
+        other = build_snapshot([movie], [], CLIENT_UUID, "Salon")
+        self.assertEqual(adopt_recovered_versions(other, applied), 0)
+
+        holder = RecoveredWrites()
+        self.assertEqual(holder.pending(), [])
+        holder.record({"status": "recovered", "applied": applied})
+        holder.record({"status": "clear"})
+        self.assertEqual(holder.pending(), applied)
+        holder.clear()
+        self.assertEqual(holder.pending(), [])
+
+        # The transaction writes the planned versions into its journal.
+        plan = {"local_client_id": CLIENT_UUID, "changes": [{
+            "type": "movie", "kodi_id": 10, "identity": ["imdb:tt0000010"], "before": {"playcount": 0},
+            "changes": {"playcount": 2}, "target_versions": applied[0]["target_versions"]}]}
+        item = TransactionRunner._validate_plan(plan, CLIENT_UUID)[0]
+        self.assertEqual(item["target_versions"], applied[0]["target_versions"])
+        legacy = TransactionRunner._validate_plan({"local_client_id": CLIENT_UUID, "changes": [
+            dict(plan["changes"][0], target_versions=None)]}, CLIENT_UUID)[0]
+        self.assertEqual(legacy["target_versions"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

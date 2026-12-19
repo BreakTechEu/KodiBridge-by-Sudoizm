@@ -27,7 +27,7 @@ PROGRESS_FORMAT = "SudoSync v2 transaction journal progress"
 # What changes in a journal after it was prepared: its state and, per item,
 # the status keys (status, started_at, verified_at, superseded_*).
 JOURNAL_STATE_KEYS = ("status", "error", "finished_at")
-ITEM_PLAN_KEYS = ("type", "kodi_id", "identity", "before", "after", "changes")
+ITEM_PLAN_KEYS = ("type", "kodi_id", "identity", "before", "after", "changes", "target_versions")
 FINISHED_STATUSES = ("committed", "aborted")
 
 # A journal of at most this many items is rewritten as a whole after every

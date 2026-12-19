@@ -17,7 +17,7 @@ from __future__ import absolute_import
 import logging
 
 from .kodi_rpc import OperationAborted, invoke_with_abort, is_aborted
-from .planning import build_sync_plan
+from .planning import adopt_recovered_versions, build_sync_plan
 from .initialization import build_initialization_plan
 from .identity import matching_kinds
 from .snapshot import (
@@ -56,7 +56,8 @@ class SyncEngine(object):
 
     def __init__(self, kodi, client_id, client_name, load_previous_local,
                  load_peer_snapshots, max_records=100000, abort_requested=None,
-                 sudosync_only=False, renumbered_ids=None, external_only=False):
+                 sudosync_only=False, renumbered_ids=None, external_only=False,
+                 recovered=None):
         if kodi is None:
             raise ValueError("kodi adapter is required")
         if not callable(load_previous_local) or not callable(load_peer_snapshots):
@@ -79,6 +80,26 @@ class SyncEngine(object):
         self._renumbered_ids = renumbered_ids
         # KodiBridge ID coverage of the last library read (see snapshot.kodibridge_id_coverage)
         self.last_coverage = None
+        # Writes of a transaction that had to be recovered (recovery.RecoveredWrites)
+        self._recovered = recovered
+
+    def _adopt_recovered(self, snapshot):
+        """Fields written by a recovered transaction get the versions of their sources.
+
+        The transaction published nothing before it stopped; without this the
+        snapshot would show its writes as fresh local edits with a newer clock
+        than their source. Returns the number of fields changed, never raises.
+        """
+        if self._recovered is None or not isinstance(snapshot, dict):
+            return 0
+        try:
+            changed = adopt_recovered_versions(snapshot, self._recovered.pending())
+        except Exception as exc:
+            logger.warning("Writes of the recovered transaction keep local versions: %s", exc)
+            return 0
+        if changed:
+            logger.info("%d field(s) written by the recovered transaction keep the versions of their sources", changed)
+        return changed
 
     def _renumbered(self):
         try:
@@ -191,6 +212,7 @@ class SyncEngine(object):
                 suppress_local_changes=bool(suppress_local_changes),
                 kept_kodi_ids_out=local_kodi_ids,
             )
+            self._adopt_recovered(candidate)
 
             if is_aborted(abort):
                 raise OperationAborted("Preview aborted before building sync plan")
@@ -298,6 +320,7 @@ class SyncEngine(object):
                 max_records=self._max_records,
                 suppress_local_changes=bool(suppress_local_changes),
             )
+            self._adopt_recovered(candidate)
             skipped_nfos = list(getattr(self._kodi, "skipped_nfos", []))
             return {
                 "active": True,
@@ -382,6 +405,7 @@ class SyncEngine(object):
                 max_records=self._max_records,
                 kept_kodi_ids_out=local_kodi_ids,
             )
+            self._adopt_recovered(candidate)
 
             if is_aborted(abort):
                 raise OperationAborted("Initialization preview aborted before building initialization plan")

@@ -111,6 +111,11 @@ class TransactionRunner(object):
                 raise TransactionError("plan item {} lacks before-values for changed fields".format(index))
             after = deepcopy(before)
             after.update(deepcopy(changes))
+            # Versions the plan gives the changed fields (their source client's
+            # or, for a resolved conflict, the newer local one). Recovery reports
+            # them with the finished items so that the snapshot published after
+            # it does not present the writes as fresh local edits.
+            target_versions = item.get("target_versions")
             normalized.append({
                 "type": item["type"],
                 "kodi_id": kodi_id,
@@ -118,6 +123,7 @@ class TransactionRunner(object):
                 "before": deepcopy(before),
                 "after": after,
                 "changes": deepcopy(changes),
+                "target_versions": deepcopy(target_versions) if isinstance(target_versions, dict) else {},
                 "status": "pending",
             })
         return normalized

@@ -12,6 +12,8 @@ journal. It never steals another client's session and never uses marker age.
 """
 from __future__ import absolute_import
 
+import threading
+
 from copy import deepcopy
 
 from .transaction import TransactionError, _field_matches
@@ -22,6 +24,60 @@ from .kodi_rpc import is_missing_item_error
 JOURNAL_FORMAT = "SudoSync v2 transaction journal"
 JOURNAL_SCHEMA_VERSION = 1
 SYNC_FIELDS = ("playcount", "lastplayed", "resume", "userrating")
+
+
+def _valid_version(version):
+    return (isinstance(version, dict) and set(version) == {"lc", "seq", "client_id"}
+            and type(version.get("lc")) is int and version["lc"] >= 0
+            and type(version.get("seq")) is int and version["seq"] >= 0
+            and isinstance(version.get("client_id"), str))
+
+
+def _applied_entry(item):
+    """What the finished transaction left in Kodi for one item, with the versions its plan gave the fields."""
+    versions = item.get("target_versions")
+    versions = versions if isinstance(versions, dict) else {}
+    fields = [field for field in item["changes"] if _valid_version(versions.get(field))]
+    return {
+        "type": item["type"],
+        "kodi_id": item["kodi_id"],
+        "identity": list(item["identity"]),
+        "changes": {field: deepcopy(item["changes"][field]) for field in fields},
+        "target_versions": {field: dict(versions[field]) for field in fields},
+    }
+
+
+class RecoveredWrites(object):
+    """Fields that a recovered transaction wrote to Kodi from other clients' snapshots.
+
+    The next snapshot built after the recovery gives them the versions of
+    their sources (``planning.adopt_recovered_versions``). Without that they
+    would look like fresh local edits with a clock newer than their source,
+    and until 2.5.0 they could so undo a change made on another Kodi between
+    the interruption and the recovery. Kept until such a snapshot is published.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = []
+
+    def record(self, recovery):
+        if not isinstance(recovery, dict):
+            return
+        applied = [entry for entry in recovery.get("applied") or []
+                   if isinstance(entry, dict) and entry.get("changes")]
+        if not applied:
+            return
+        with self._lock:
+            self._entries = list(applied)
+
+    def pending(self):
+        with self._lock:
+            return deepcopy(self._entries)
+
+    def clear(self):
+        with self._lock:
+            self._entries = []
 
 
 class RecoveryRunner(object):
@@ -156,7 +212,8 @@ class RecoveryRunner(object):
             # newer local state, so the marker is released without writing.
             if journal["status"] == "committed":
                 self._coordinator.release(session_id)
-                return {"status": "recovered", "session_id": session_id, "already_committed": True}
+                return {"status": "recovered", "session_id": session_id, "already_committed": True,
+                        "applied": [_applied_entry(item) for item in journal["items"] if item["status"] == "verified"]}
 
             superseded = []
 
@@ -220,7 +277,8 @@ class RecoveryRunner(object):
             self._persist_journal(deepcopy(journal))
             self._coordinator.release(session_id)
             return {"status": "recovered", "session_id": session_id, "already_committed": False,
-                    "superseded": superseded}
+                    "superseded": superseded,
+                    "applied": [_applied_entry(item) for item in journal["items"] if item["status"] == "verified"]}
         except Exception as exc:
             journal["status"] = "needs_recovery"
             journal["error"] = str(exc)

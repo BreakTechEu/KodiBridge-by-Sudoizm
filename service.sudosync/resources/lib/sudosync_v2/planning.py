@@ -19,6 +19,7 @@ from . import SYNC_FIELDS
 from .identity import strong_aliases
 from .merge import plan_field_merge
 from .schema import validate_snapshot
+from .transaction import _field_matches
 
 
 class PlanningError(ValueError):
@@ -236,6 +237,78 @@ def build_sync_plan(local_snapshot, peer_snapshots, local_kodi_ids, max_records=
     }
 
 
+def _records_by_alias(snapshot):
+    by_alias = {"movie": {}, "episode": {}}
+    for media_type, key in (("movie", "movies"), ("episode", "episodes")):
+        for record in snapshot[key]:
+            for alias in strong_aliases(media_type, record["ids"]):
+                by_alias[media_type].setdefault(alias, []).append(record)
+    return by_alias
+
+
+def _match_identity(by_alias, media_type, identity):
+    """The one record that carries every entry of a full identity, else None.
+
+    The identity is the full identifier set of one local record, so a record
+    must match every entry. Matching any single entry is ambiguous when items
+    share an external ID and differ only by KodiBridge ID.
+    """
+    candidates = None
+    for entry in identity:
+        if not isinstance(entry, str) or ":" not in entry:
+            return None
+        kind, value = entry.split(":", 1)
+        matched = {id(record): record for record in by_alias[media_type].get((media_type, kind, value), [])}
+        candidates = matched if candidates is None else {key: rec for key, rec in candidates.items() if key in matched}
+    if not identity or len(candidates or {}) != 1:
+        return None
+    return next(iter(candidates.values()))
+
+
+def adopt_recovered_versions(snapshot, applied):
+    """Give fields written by a recovered transaction the versions of their sources.
+
+    ``applied`` comes from ``RecoveryRunner``: for every item it finished, the
+    values left in Kodi and the versions the plan gave them. A candidate
+    snapshot built right after the recovery shows those values as local edits
+    with a newer clock than their source, because the transaction never
+    published its result. Here each field that still holds the recovered value
+    gets its planned version back; a field the user has changed since keeps the
+    version of that edit. Returns the number of fields changed.
+    """
+    changed = 0
+    by_alias = None
+    for entry in applied or []:
+        if not isinstance(entry, dict) or entry.get("type") not in ("movie", "episode"):
+            continue
+        media_type = entry["type"]
+        changes = entry.get("changes")
+        versions = entry.get("target_versions")
+        if not isinstance(changes, dict) or not changes or not isinstance(versions, dict):
+            continue
+        if by_alias is None:
+            by_alias = _records_by_alias(snapshot)
+        record = _match_identity(by_alias, media_type, entry.get("identity") or [])
+        if record is None:
+            continue
+        for field, value in changes.items():
+            version = versions.get(field)
+            if field not in SYNC_FIELDS or not _valid_version(version):
+                continue
+            # Kodi still holds the value the transaction wrote from the other snapshot.
+            if _field_matches(record["state"], value, field) and record["versions"].get(field) != version:
+                record["versions"][field] = deepcopy(version)
+                changed += 1
+    return changed
+
+
+def _valid_version(version):
+    return (isinstance(version, dict) and set(version) == {"lc", "seq", "client_id"}
+            and type(version.get("lc")) is int and version["lc"] >= 0
+            and type(version.get("seq")) is int and version["seq"] >= 0
+            and isinstance(version.get("client_id"), str))
+
+
 def apply_plan_to_snapshot(snapshot, plan, max_records=100000):
     """Return a new snapshot with applied plan changes and preserved target_versions.
 
@@ -254,11 +327,7 @@ def apply_plan_to_snapshot(snapshot, plan, max_records=100000):
         raise PlanningError("plan does not belong to this snapshot's client")
 
     updated = deepcopy(snapshot)
-    records_by_alias = {"movie": {}, "episode": {}}
-    for media_type, key in (("movie", "movies"), ("episode", "episodes")):
-        for record in updated[key]:
-            for alias in strong_aliases(media_type, record["ids"]):
-                records_by_alias[media_type].setdefault(alias, []).append(record)
+    records_by_alias = _records_by_alias(updated)
 
     for item in plan["changes"]:
         if not isinstance(item, dict) or item.get("type") not in ("movie", "episode"):

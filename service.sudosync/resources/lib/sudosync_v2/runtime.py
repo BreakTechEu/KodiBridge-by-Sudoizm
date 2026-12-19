@@ -22,7 +22,7 @@ from .copies import CopyAwareKodiAdapter
 from .engine import SyncEngine
 from .native_shared_lock import NativeSharedFileLockFactory
 from .planning import apply_plan_to_snapshot
-from .recovery import RecoveryRunner
+from .recovery import RecoveryRunner, RecoveredWrites
 from .session import SharedOperationCoordinator
 from .storage import SharedJsonRepository, document_limit_bytes
 from .transaction import TransactionRunner
@@ -63,7 +63,7 @@ class V2ServiceRuntime(object):
     A blocked or deferred recovery result prevents all subsequent library reads.
     """
 
-    def __init__(self, client_id, recovery_runner, sync_engine, abort_requested=None):
+    def __init__(self, client_id, recovery_runner, sync_engine, abort_requested=None, recovered=None):
         if not isinstance(client_id, str) or not client_id.strip():
             raise ValueError("client_id must be a non-empty string")
         if recovery_runner is None or not callable(getattr(recovery_runner, "recover_on_start", None)):
@@ -74,6 +74,8 @@ class V2ServiceRuntime(object):
         self._recovery_runner = recovery_runner
         self._sync_engine = sync_engine
         self._abort_requested = abort_requested
+        # Writes of a recovered transaction (recovery.RecoveredWrites), shared with the sync engine
+        self._recovered = recovered
 
     def start(self, abort_requested=None, suppress_local_changes=False):
         """Recover any owned session before allowing a preview cycle."""
@@ -97,6 +99,8 @@ class V2ServiceRuntime(object):
         recovery = self._recovery_runner.recover_on_start(self._client_id)
         if not isinstance(recovery, dict) or not isinstance(recovery.get("status"), str):
             raise V2RuntimeError("Recovery runner returned an invalid startup result")
+        if self._recovered is not None:
+            self._recovered.record(recovery)
 
         status = recovery["status"]
         if status in ("blocked", "deferred"):
@@ -126,7 +130,7 @@ class V2RuntimeComponents(object):
 
     def __init__(self, service_runtime, catalog, transaction_store,
                  coordinator, transaction_runner, sync_engine=None,
-                 client_id=None, max_records=100000):
+                 client_id=None, max_records=100000, recovered=None):
         self.service_runtime = service_runtime
         self.catalog = catalog
         self.transaction_store = transaction_store
@@ -135,6 +139,18 @@ class V2RuntimeComponents(object):
         self.sync_engine = sync_engine
         self.client_id = client_id
         self.max_records = max_records
+        # Writes of a recovered transaction that the next published snapshot must version correctly
+        self.recovered = recovered
+
+    def _record_recovery(self, recovery):
+        if self.recovered is not None:
+            self.recovered.record(recovery)
+        return recovery
+
+    def _recovered_published(self):
+        """The snapshot built in this cycle carries the recovered writes: they are no longer pending."""
+        if self.recovered is not None:
+            self.recovered.clear()
 
     def start(self, abort_requested=None, suppress_local_changes=False):
         """Recover the owned session, then create a read-only startup preview."""
@@ -158,7 +174,8 @@ class V2RuntimeComponents(object):
         client_id = self.client_id or (getattr(self.service_runtime, "_client_id", None) if self.service_runtime else None)
         if not client_id or not str(client_id).strip():
             raise V2RuntimeError("client_id is required for recover")
-        recovery = self.service_runtime._recovery_runner.recover_on_start(client_id)
+        recovery = self._record_recovery(
+            self.service_runtime._recovery_runner.recover_on_start(client_id))
         if not isinstance(recovery, dict) or not isinstance(recovery.get("status"), str):
             raise V2RuntimeError("Recovery runner returned an invalid startup result")
         status = recovery["status"]
@@ -227,6 +244,8 @@ class V2RuntimeComponents(object):
                         or previous.get("episodes") != candidate.get("episodes")
                         or previous.get("client") != candidate.get("client")):
                     published_path = self.catalog.publish(candidate)
+                    # The published snapshot versions the recovered writes as their sources did.
+                    self._recovered_published()
             return {
                 "status": "no_changes",
                 "recovery": startup.get("recovery"),
@@ -250,6 +269,7 @@ class V2RuntimeComponents(object):
                         or previous.get("episodes") != candidate.get("episodes")
                         or previous.get("client") != candidate.get("client")):
                     published_path = self.catalog.publish(candidate)
+                    self._recovered_published()
             return {
                 "status": "deferred",
                 "reason": tx_result.get("reason", "deferred"),
@@ -262,6 +282,7 @@ class V2RuntimeComponents(object):
 
         post_snapshot = apply_plan_to_snapshot(candidate, plan, max_records=self.max_records)
         published_path = self.catalog.publish(post_snapshot)
+        self._recovered_published()
         self._align_copies()
         return {
             "status": "committed",
@@ -271,6 +292,17 @@ class V2RuntimeComponents(object):
             "published_snapshot_path": published_path,
             "applied_count": len(changes),
         }
+
+    def _own_session_pending(self, client_id):
+        """True when this Kodi's unfinished transaction has not been recovered yet."""
+        inspect = getattr(self.coordinator, "inspect", None)
+        if not callable(inspect):
+            return False
+        try:
+            return (inspect(client_id) or {}).get("state") == "owned_recovery"
+        except Exception:
+            # Unknown: do not publish over an operation that may be unfinished.
+            return True
 
     def resolve_conflict(self, media_type, kodi_id, field, value, abort_requested=None,
                          expected_identity=None, expected_version=None):
@@ -369,6 +401,7 @@ class V2RuntimeComponents(object):
                 }
         post_snapshot = apply_plan_to_snapshot(candidate, resolution_plan, max_records=self.max_records)
         published_path = self.catalog.publish(post_snapshot)
+        self._recovered_published()
         return {
             "status": "resolved",
             "transaction": tx_result,
@@ -383,6 +416,19 @@ class V2RuntimeComponents(object):
         if self.sync_engine is None:
             raise V2RuntimeError("sync_engine is required for publish_local_snapshot")
         client_id = self.client_id or self.service_runtime._client_id
+        if self._own_session_pending(client_id):
+            # Until 2.5.0 the writes of the unfinished transaction were published
+            # here as fresh local edits, with a clock newer than their sources,
+            # before recovery could version them. The next regular cycle
+            # recovers the transaction and publishes them correctly.
+            return {
+                "status": "deferred",
+                "reason": "recovery_pending",
+                "snapshot": None,
+                "published_snapshot_path": None,
+                "skipped_nfos": [],
+                "skipped_nfo_count": 0,
+            }
         res = self.sync_engine.publish_local_snapshot(
             abort_requested=abort_requested,
             suppress_local_changes=suppress_local_changes,
@@ -407,6 +453,7 @@ class V2RuntimeComponents(object):
                 or previous.get("episodes") != candidate.get("episodes")
                 or previous.get("client") != candidate.get("client")):
             published_path = self.catalog.publish(candidate)
+            self._recovered_published()
         return {
             "status": "published" if published_path else "unchanged",
             "snapshot": candidate,
@@ -420,7 +467,8 @@ class V2RuntimeComponents(object):
         if self.sync_engine is None:
             raise V2RuntimeError("sync_engine is required for initialization_preview")
         client_id = self.client_id or self.service_runtime._client_id
-        recovery = self.service_runtime._recovery_runner.recover_on_start(client_id)
+        recovery = self._record_recovery(
+            self.service_runtime._recovery_runner.recover_on_start(client_id))
         status = recovery.get("status") if isinstance(recovery, dict) else None
         if status in ("blocked", "deferred"):
             return {"status": status, "recovery": recovery, "preview": None}
@@ -466,6 +514,7 @@ class V2RuntimeComponents(object):
         client_id = self.client_id or candidate["client"]["id"]
         if not changes:
             published_path = self.catalog.publish(candidate)
+            self._recovered_published()
             return {
                 "status": "no_changes",
                 "recovery": init_res.get("recovery"),
@@ -487,6 +536,7 @@ class V2RuntimeComponents(object):
             }
         post_snapshot = apply_plan_to_snapshot(candidate, plan, max_records=self.max_records)
         published_path = self.catalog.publish(post_snapshot)
+        self._recovered_published()
         return {
             "status": "committed",
             "recovery": init_res.get("recovery"),
@@ -593,6 +643,8 @@ def build_v2_runtime(kodi, shared_backend, shared_base_path, lock_factory,
         transaction_store.load_journal,
         transaction_store.persist_journal,
     )
+    # The snapshot published after a recovery versions the recovered writes as their sources did.
+    recovered = RecoveredWrites()
     engine = SyncEngine(
         kodi,
         client_id,
@@ -604,8 +656,10 @@ def build_v2_runtime(kodi, shared_backend, shared_base_path, lock_factory,
         sudosync_only=sudosync_only,
         renumbered_ids=renumbered_ids,
         external_only=external_only,
+        recovered=recovered,
     )
-    service_runtime = V2ServiceRuntime(client_id, recovery, engine, abort_requested=abort_requested)
+    service_runtime = V2ServiceRuntime(
+        client_id, recovery, engine, abort_requested=abort_requested, recovered=recovered)
     transaction_runner = TransactionRunner(
         kodi,
         coordinator,
@@ -621,6 +675,7 @@ def build_v2_runtime(kodi, shared_backend, shared_base_path, lock_factory,
         sync_engine=engine,
         client_id=client_id,
         max_records=max_records,
+        recovered=recovered,
     )
 
 
