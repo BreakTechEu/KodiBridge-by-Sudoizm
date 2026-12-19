@@ -73,6 +73,14 @@ def _identifiers(item):
         raise SnapshotBuildError(str(exc))
 
 
+def _describe_item(media_type, item, index):
+    """The record an error is about: its Kodi ID and title, never a path with credentials."""
+    kodi_id = item.get("movieid" if media_type == "movie" else "episodeid")
+    title = item.get("title") or item.get("label") or item.get("showtitle")
+    where = str(kodi_id) if kodi_id is not None else "#" + str(index)
+    return "{} {}{}".format(media_type, where, " '{}'".format(title) if title else "")
+
+
 def _state(item):
     playcount = item.get("playcount", 0)
     if playcount is None:
@@ -198,11 +206,19 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
     output = {"movie": [], "episode": []}
     kept_ids = {"movie": [], "episode": []}
     for media_type, source in (("movie", movies), ("episode", episodes)):
+        def _item_ids(item, index=0):
+            # A record that cannot be read stops the whole snapshot: name it,
+            # so the user knows which one to look at.
+            try:
+                return _identifiers(item)
+            except SnapshotBuildError as exc:
+                raise SnapshotBuildError("{} ({})".format(exc, _describe_item(media_type, item, index)))
+
         if media_type == "episode":
             sudo_counts = {}
             for item in source:
                 if isinstance(item, dict):
-                    ids_temp = _identifiers(item)
+                    ids_temp = _item_ids(item)
                     s_id = ids_temp.get("sudosync")
                     if s_id:
                         sudo_counts[s_id] = sudo_counts.get(s_id, 0) + 1
@@ -230,7 +246,7 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
         current_base_counts = {}
         for item in source:
             if isinstance(item, dict):
-                base = _sudosync_base(_identifiers(item).get("sudosync"))
+                base = _sudosync_base(_item_ids(item).get("sudosync"))
                 if base:
                     current_base_counts[base] = current_base_counts.get(base, 0) + 1
         current_bases = set(current_base_counts)
@@ -238,7 +254,7 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
         current_by_sudosync = {}
         for item in source:
             if isinstance(item, dict):
-                item_ids = _identifiers(item)
+                item_ids = _item_ids(item)
                 sid = item_ids.get("sudosync")
                 if sid:
                     current_by_sudosync.setdefault(str(sid).strip().casefold(), []).append(item_ids)
@@ -251,7 +267,7 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
         for index, item in enumerate(source):
             if not isinstance(item, dict):
                 raise SnapshotBuildError("{}[{}] must be an object".format(media_type, index))
-            ids = _identifiers(item)
+            ids = _item_ids(item, index)
             has_sudosync = bool(ids.get("sudosync") and str(ids.get("sudosync")).strip())
             identities = _identity_keys(media_type, ids)
             duplicate_detected = False
@@ -403,7 +419,10 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
                                 _describe_ids(ids, conflicting_kinds),
                             )
                         )
-            state = _state(item)
+            try:
+                state = _state(item)
+            except SnapshotBuildError as exc:
+                raise SnapshotBuildError("{} ({})".format(exc, _describe_item(media_type, item, index)))
             versions = _record_versions(
                 state,
                 prior,

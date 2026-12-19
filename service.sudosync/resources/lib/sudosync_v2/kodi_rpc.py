@@ -163,6 +163,29 @@ def is_missing_item_error(exc):
     return isinstance(exc, KodiRpcError) and getattr(exc, "code", None) == JSONRPC_INVALID_PARAMS
 
 
+def _kodi_identifiers(record, media_type):
+    """Identifiers of a Kodi record before its .nfo is read.
+
+    ``uniqueid`` is the source and ``imdbnumber`` completes it. When the two
+    disagree (a changed scraper left the old number), ``uniqueid`` wins. Until
+    2.5.0 such a record stopped the snapshot of the whole library.
+    """
+    kodi_ids = internal_ids_from_external(record.get("uniqueid"))
+    if record.get("imdbnumber"):
+        imdb = normalize_identifier("imdb", record.get("imdbnumber"))
+        if imdb is not None:
+            if "imdb" in kodi_ids and normalize_identifier("imdb", kodi_ids["imdb"]) != imdb:
+                item_desc = record.get("file") or record.get("label") or str(
+                    record.get("movieid") or record.get("episodeid") or media_type)
+                logger.warning(
+                    "Kodi returned conflicting IMDb identifiers for %s (uniqueid: %s, imdbnumber: %s); keeping uniqueid value",
+                    item_desc, kodi_ids["imdb"], imdb,
+                )
+            else:
+                kodi_ids["imdb"] = imdb
+    return kodi_ids
+
+
 class KodiJsonRpcAdapter(object):
     """Kodi JSON-RPC wrapper with bounded pagination and strict response checks."""
 
@@ -538,7 +561,9 @@ class KodiJsonRpcAdapter(object):
             for item in items:
                 if isinstance(item, dict):
                     item = dict(item)
-                    item["uniqueid"] = internal_ids_from_external(item.get("uniqueid"))
+                    item["uniqueid"] = _kodi_identifiers(item, media_type)
+                    # Merged into uniqueid above; left on the record it could disagree with it.
+                    item.pop("imdbnumber", None)
                 mapped.append(item)
             return mapped
         if progress_callback is None:
@@ -554,20 +579,7 @@ class KodiJsonRpcAdapter(object):
                 if not isinstance(item, dict):
                     raise KodiRpcError("Kodi returned an invalid {} library record".format(media_type))
                 record = dict(item)
-                kodi_ids = internal_ids_from_external(record.get("uniqueid"))
-                if record.get("imdbnumber"):
-                    imdb = normalize_identifier("imdb", record.get("imdbnumber"))
-                    if imdb is not None:
-                        if "imdb" in kodi_ids and normalize_identifier("imdb", kodi_ids["imdb"]) != imdb:
-                            item_desc = record.get("file") or record.get("label") or str(record.get("movieid") or record.get("episodeid") or media_type)
-                            logger.warning(
-                                "Kodi returned conflicting IMDb identifiers for %s (uniqueid: %s, imdbnumber: %s); keeping uniqueid value",
-                                item_desc,
-                                kodi_ids["imdb"],
-                                imdb,
-                            )
-                        else:
-                            kodi_ids["imdb"] = imdb
+                kodi_ids = _kodi_identifiers(record, media_type)
                 try:
                     nfo_ids = self._read_nfo_ids(
                         record.get("file"),
@@ -600,6 +612,7 @@ class KodiJsonRpcAdapter(object):
                             )
                     kodi_ids[kind] = value
                 record["uniqueid"] = kodi_ids
+                record.pop("imdbnumber", None)
                 enriched.append(record)
                 if progress_callback:
                     progress_callback(idx + 1, total, media_type, record)

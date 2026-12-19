@@ -37,6 +37,7 @@ from resources.lib.sudosync_i18n import tr  # noqa: E402
 from resources.lib.sudosync_v2.kodi_rpc import (
     KodiJsonRpcAdapter, KodiRpcError, LibraryChangedError, OperationAborted,
 )  # noqa: E402
+from resources.lib.sudosync_v2.snapshot import SnapshotBuildError, build_snapshot  # noqa: E402
 from resources.lib.sudosync_v2.runtime import ProcessLocalLockFactory, build_v2_runtime  # noqa: E402
 from resources.lib.sudosync_v2.session import SharedOperationCoordinator  # noqa: E402
 from resources.lib.sudosync_v2.storage import (  # noqa: E402
@@ -1316,6 +1317,54 @@ class TestSettingsAndDialogs(unittest.TestCase):
         self.assertIn("is offline", message)
         self.assertNotIn("Tajne-Haslo", message)
         self.assertNotIn("kodi", message)
+
+
+CLIENT_UUID = "12345678-1234-4234-8234-123456789012"
+
+
+def _conflicting_imdb_library(request):
+    # A changed scraper left the old number in imdbnumber; uniqueid has the new one.
+    return {"movies": [{"movieid": 5, "label": "Film", "title": "Film",
+                        "file": "smb://kodi:Tajne-Haslo@192.0.2.10/Media/Film.mkv",
+                        "uniqueid": {"imdb": "tt111", "tmdb": 42}, "imdbnumber": "tt222", "playcount": 1}],
+            "limits": {"start": 0, "end": 1, "total": 1}}
+
+
+class TestUnreadableRecord(unittest.TestCase):
+    """One library record that cannot be read must not stop the whole library."""
+
+    @staticmethod
+    def _adapter(nfo_reader):
+        def transport(payload):
+            request = json.loads(payload)
+            return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": _conflicting_imdb_library(request)})
+        return KodiJsonRpcAdapter(transport, nfo_reader=nfo_reader)
+
+    def test_conflicting_imdb_numbers_do_not_stop_the_snapshot(self):
+        # The adapter already kept the value of uniqueid, but left imdbnumber on the
+        # record: until 2.5.0 the snapshot builder then refused the whole library.
+        for nfo_reader in (None, lambda path, max_bytes: None):
+            movies = self._adapter(nfo_reader).get_movies()
+            self.assertNotIn("imdbnumber", movies[0])
+            snapshot = build_snapshot(movies, [], CLIENT_UUID, "Living Room")
+            self.assertEqual(snapshot["movies"][0]["ids"]["imdb"], "tt111")
+
+    def test_imdbnumber_still_completes_a_missing_uniqueid(self):
+        def transport(payload):
+            request = json.loads(payload)
+            result = _conflicting_imdb_library(request)
+            result["movies"][0].pop("uniqueid")
+            return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+
+        movies = KodiJsonRpcAdapter(transport).get_movies()
+        snapshot = build_snapshot(movies, [], CLIENT_UUID, "Living Room")
+        self.assertEqual(snapshot["movies"][0]["ids"]["imdb"], "tt222")
+
+    def test_error_names_the_record_without_its_path(self):
+        movie = dict(_conflicting_imdb_library(None)["movies"][0], uniqueid={"tmdb": 42}, userrating=11)
+        with self.assertRaises(SnapshotBuildError) as raised:
+            build_snapshot([movie], [], CLIENT_UUID, "Living Room")
+        self.assertEqual(str(raised.exception), "userrating must be empty or an integer from 1 to 10 (movie 5 'Film')")
 
 
 if __name__ == "__main__":
