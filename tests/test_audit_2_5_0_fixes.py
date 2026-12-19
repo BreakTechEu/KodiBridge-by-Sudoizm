@@ -1275,7 +1275,7 @@ class TestLibraryReadTwice(unittest.TestCase):
 
 class TestSettingsAndDialogs(unittest.TestCase):
     def test_settings_that_did_nothing_are_gone(self):
-        # "Show notifications" described a toast removed in 2.4.3; auto_install_updates has no setting at all.
+        # "Show notifications" described a toast removed in 2.2.0; auto_install_updates has no setting at all.
         settings_xml = open(os.path.join(REPO_ROOT, "service.sudosync", "resources", "settings.xml"),
                             "r", encoding="utf-8").read()
         self.assertNotIn('id="notifications"', settings_xml)

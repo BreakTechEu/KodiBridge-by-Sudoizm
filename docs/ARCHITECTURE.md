@@ -118,7 +118,7 @@ Opcja sieciowa `sudosync_id_enabled` wybiera tryb; usługa czyta ją w każdym c
 
 ### 4.1. Separacja konfiguracji sieciowej od lokalnej
 - **Konfiguracja sieciowa (`SudoSync.cfg` / `system/config.json`):** Przechowuje parametry wspólne dla całej sieci lokalnej: włączenie KodiBridge ID, wersję schematu oraz wymaganą minimalną wersję dodatku (`min_addon_version`).
-- **Konfiguracja lokalna klienta (`settings.xml` w profilu dodatku):** Przechowuje unikalny UUID klienta, lokalną przyjazną nazwę (alias wyświetlany w UI), lokalną ścieżkę do udziału oraz częstotliwość sprawdzania aktualizacji (`check_updates`). Przełącznik powiadomień o danych odebranych z innego Kodi usunięto w 2.5.0: opisywane przez niego powiadomienie zniknęło już w 2.4.3. Ustawienia lokalne nigdy nie są współdzielone ani nadpisywane przez inne urządzenia.
+- **Konfiguracja lokalna klienta (`settings.xml` w profilu dodatku):** Przechowuje unikalny UUID klienta, lokalną przyjazną nazwę (alias wyświetlany w UI), lokalną ścieżkę do udziału oraz częstotliwość sprawdzania aktualizacji (`check_updates`). Przełącznik powiadomień o danych odebranych z innego Kodi usunięto w 2.5.0: opisywane przez niego powiadomienie zniknęło w 2.2.0. Ustawienia lokalne nigdy nie są współdzielone ani nadpisywane przez inne urządzenia.
 
 ### 4.2. Bezpieczny mechanizm aktualizacji
 Wycofano przestarzały mechanizm aktualizacji z niesprawdzonych plików wrzucanych do folderu NAS. Wdrożono nowoczesny, bezpieczny proces dwutorowy:

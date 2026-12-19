@@ -10,12 +10,12 @@ Poprawki po audycie kodu:
 - Dzierżawa aktywnego Kodi: podczas pracy liczy się właściciel zapisany w dzierżawie, a nie jej wiek, więc rozjechane zegary urządzeń nie oddają jej drugiemu Kodi. W czasie długich kroków (duża transakcja, okno postępu, publikacja snapshotu) dzierżawę odświeża wątek w tle, a jej utrata przerywa cykl bez okna błędu.
 - Odzyskanie przerwanej transakcji: wartości zapisane z innych Kodi zachowują ich wersje, więc nie są ogłaszane jako zmiana z tego Kodi i nie cofają nowszych zmian z innych urządzeń. Publikacja w trakcie odtwarzania czeka, dopóki własna transakcja nie zostanie odzyskana.
 - Jeden film albo odcinek o różnych numerach IMDb w `uniqueid` i w `imdbnumber` (np. po zmianie scrapera) nie zatrzymuje już całej biblioteki: wygrywa `uniqueid`. Błąd nieczytelnej pozycji podaje jej typ, Kodi ID i tytuł.
-- Odczyt biblioteki, w trakcie którego Kodi zwróci ten sam rekord drugi raz, jest powtarzany zamiast trafiać do snapshotu.
+- Odczyt biblioteki, w trakcie którego Kodi zwróci ten sam rekord drugi raz, nie trafia do snapshotu: cykl jest przekładany i biblioteka jest czytana ponownie, tak jak gdy zmieni się w trakcie czytania.
 - Nadawanie KodiBridge ID: wpis do wycofania jest zapisywany przed zmianą pliku `.nfo`, a istniejący `.nfo.bak` nie jest nadpisywany (nowa kopia dostaje datę w nazwie). Wycofywanie trzyma tę samą blokadę co nadawanie, a uszkodzony albo pozostały po zerwaniu plik `assign_ids.lock` nie blokuje już nadawania.
 - Aktualizator: każdy plik `.py` z paczki jest sprawdzany w Pythonie tego Kodi przed instalacją, poprzednia wersja dodatku zostaje na dysku do pierwszego startu nowej, a `min_addon_version` jest podnoszony przy pierwszym starcie nowej wersji, a nie w chwili instalacji.
 - Blokada `system/config.json` na SMB i NFS: dwa Kodi nie mogą już jednocześnie uznać jej za swoją. `status.json` jest zapisywany pod blokadą, więc usługa i skrypt ustawień nie nadpisują swoich zapisów.
 - Okna błędów aktualizatora i testu zapisu nie pokazują już danych logowania ze ścieżki udziału.
-- Usunięto przełącznik „Pokazuj powiadomienia o danych odebranych z innego Kodi” (opisywane przez niego powiadomienie zniknęło w 2.4.3) oraz martwy kod licznika ID z wersji do 2.2.11.
+- Usunięto przełącznik „Pokazuj powiadomienia o danych odebranych z innego Kodi”, który nic nie robił od 2.2.0 (wtedy zniknęło opisywane przez niego powiadomienie), oraz kod licznika ID z czasów silnika 1.x, od 2.4.10 bez żadnego wywołania.
 - Pakiet wydania buduje `tools/build_release_zip.py` z commita git, a test pakietu pilnuje układu paczki w CI. Pliki tekstowe w paczce mają końce linii LF (w 2.4.10 były CRLF, bo paczkę zbudowano z katalogu roboczego Windows).
 
 KodiBridge by Sudoizm 2.4.10
