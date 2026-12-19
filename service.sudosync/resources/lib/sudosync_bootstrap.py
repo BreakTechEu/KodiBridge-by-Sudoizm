@@ -146,7 +146,8 @@ def test_vfs_rw(test_dir):
             
         return True, "OK"
     except Exception as exc:
-        return False, str(exc)
+        # The message ends in a dialog and can quote the path with the login and the password.
+        return False, mask_vfs_credentials(str(exc))
 
 MAX_BOOTSTRAP_JSON_BYTES = 8 * 1024 * 1024
 
@@ -577,9 +578,10 @@ def enforce_network_version_guard(base_path, cfg=None):
                 return False
         except Exception as exc:
             log("GitHub update during version guard failed: {}".format(exc), xbmc.LOGERROR)
+            # The message can quote a path of the shared folder.
             dialog.ok(
                 tr(32506),
-                tr(32507, exc),
+                mask_vfs_credentials(tr(32507, exc)),
             )
 
     if dialog.yesno(
@@ -596,7 +598,8 @@ def enforce_network_version_guard(base_path, cfg=None):
                     # Kodi restarts the updated service; this instance stops here.
                     return False
             except Exception as exc:
-                dialog.ok(tr(32324), str(exc))
+                # A chosen ZIP can lie on the shared folder, with credentials in its path.
+                dialog.ok(tr(32324), mask_vfs_credentials(str(exc)))
 
     dialog.ok(
         tr(32512),
@@ -1164,7 +1167,7 @@ def run_bootstrap(force_select_path=False):
     log("Testowanie dostępu R/W do {}".format(mask_vfs_credentials(base_path)))
     success, msg = test_vfs_rw(base_path)
     if not success:
-        xbmcgui.Dialog().ok(tr(32538), tr(32539, msg))
+        xbmcgui.Dialog().ok(tr(32538), tr(32539, mask_vfs_credentials(msg)))
         return False
 
     if migrated_from:

@@ -664,6 +664,10 @@ class KodiJsonRpcAdapter(object):
         all_items = []
         start = 0
         expected_total = None
+        # A library changed while it is read can hand out one record twice
+        # with the total unchanged (one item added, another removed).
+        id_key = collection_key[:-1] + "id" if collection_key.endswith("s") else "id"
+        seen_ids = set()
         while True:
             if self._is_aborted(abort_requested):
                 raise OperationAborted("{} aborted during pagination".format(method), partial_items=all_items)
@@ -696,6 +700,12 @@ class KodiJsonRpcAdapter(object):
             for item in items:
                 if self._is_aborted(abort_requested):
                     raise OperationAborted("{} aborted while processing items".format(method), partial_items=all_items)
+                item_id = item.get(id_key) if isinstance(item, dict) else None
+                if item_id is not None and item_id in seen_ids:
+                    raise LibraryChangedError(
+                        "{} returned record {} twice during pagination; refusing an inconsistent snapshot".format(
+                            method, item_id))
+                seen_ids.add(item_id)
                 all_items.append(item)
                 if progress_callback:
                     progress_callback(len(all_items), expected_total or len(all_items), collection_key, item)

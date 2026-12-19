@@ -36,14 +36,6 @@ msgctxt "#32007"
 msgid "Collect-only mode periodically refreshes this device snapshot."
 msgstr "Collect-only mode periodically refreshes this device snapshot."
 
-msgctxt "#32008"
-msgid "Show notifications"
-msgstr "Show notifications for data received from another Kodi"
-
-msgctxt "#32009"
-msgid "Shows a toast notification when remote changes are applied to this Kodi library."
-msgstr "Shows a toast notification when remote changes are applied to this Kodi library."
-
 msgctxt "#32010"
 msgid "Tools"
 msgstr "Tools"

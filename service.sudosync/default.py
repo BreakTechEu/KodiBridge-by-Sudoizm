@@ -23,6 +23,7 @@ from resources.lib.sudosync_core import (
     mask_vfs_credentials,
     preview_sudosync_ids,
     read_local_status,
+    record_github_update_check,
     addon_settings,
 )
 from resources.lib.sudosync_i18n import tr
@@ -85,21 +86,9 @@ def show_status():
 
 
 def update_dialog():
-    import os
-    import time
-    from resources.lib.sudosync_core import _addon_profile_path, _write_local_json, utc_now
-
     result = find_github_update()
-    local_status = read_local_status()
-    local_status["last_github_update_check_epoch"] = time.time()
-    local_status["last_github_update_check_at"] = utc_now()
-    local_status["last_github_update_result"] = {
-        "available": bool(result.get("available")),
-        "version": str(result.get("version") or ""),
-        "current_version": str(result.get("current_version") or ""),
-        "error": str(result.get("error") or ""),
-    }
-    _write_local_json(os.path.join(_addon_profile_path(), "status.json"), local_status)
+    # Under the status lock: the service writes status.json from its own thread.
+    record_github_update_check(result)
 
     if result.get("error"):
         xbmcgui.Dialog().ok(tr(32113), tr(32114, result["error"]))

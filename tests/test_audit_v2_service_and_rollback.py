@@ -175,7 +175,6 @@ class TestSudoSyncIdRollback(unittest.TestCase):
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
                 patch.object(sudosync_core, "addon_settings", return_value={"sudosync_id_enabled": True, "base_path": "smb://nas/.sudosync/"}), \
                 patch.object(sudosync_core, "collect_library", return_value=(movies, [])), \
-                patch.object(sudosync_core, "get_or_sync_network_id_and_alias", return_value="DOM"), \
                 patch.object(sudosync_core, "_find_best_nfo", return_value=(nfo_path, False, False)), \
                 patch.object(sudosync_core, "rpc", return_value={}):
             assign_res = sudosync_core.assign_sudosync_ids(show_notification=False)
@@ -206,7 +205,6 @@ class TestSudoSyncIdRollback(unittest.TestCase):
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
                 patch.object(sudosync_core, "addon_settings", return_value={"sudosync_id_enabled": True, "base_path": "smb://nas/.sudosync/"}), \
                 patch.object(sudosync_core, "collect_library", return_value=(movies, [])), \
-                patch.object(sudosync_core, "get_or_sync_network_id_and_alias", return_value="DOM"), \
                 patch.object(sudosync_core, "_find_best_nfo", return_value=(nfo_path, False, False)), \
                 patch.object(sudosync_core, "rpc", return_value={}):
             assign_res = sudosync_core.assign_sudosync_ids(show_notification=False)
@@ -244,7 +242,6 @@ class TestSudoSyncIdRollback(unittest.TestCase):
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
                 patch.object(sudosync_core, "addon_settings", return_value={"sudosync_id_enabled": True, "base_path": "smb://nas/.sudosync/"}), \
                 patch.object(sudosync_core, "collect_library", return_value=(movies, [])), \
-                patch.object(sudosync_core, "get_or_sync_network_id_and_alias", return_value="DOM"), \
                 patch.object(sudosync_core, "_find_best_nfo", return_value=(nfo_path, False, False)), \
                 patch.object(sudosync_core, "rpc", return_value={}):
             assign_res = sudosync_core.assign_sudosync_ids(show_notification=False)

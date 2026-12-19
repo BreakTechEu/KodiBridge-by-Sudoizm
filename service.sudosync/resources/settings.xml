@@ -28,11 +28,6 @@
           <constraints><minimum>60</minimum><step>60</step><maximum>3600</maximum></constraints>
           <control type="slider" format="integer"><popup>true</popup></control>
         </setting>
-        <setting id="notifications" type="boolean" label="32008" help="32009">
-          <level>0</level>
-          <default>true</default>
-          <control type="toggle"/>
-        </setting>
       </group>
       <group id="3" label="32030">
         <setting id="check_updates" type="boolean" label="32031" help="32032">

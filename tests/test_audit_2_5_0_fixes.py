@@ -34,7 +34,9 @@ import service as sudosync_service  # noqa: E402
 from resources.lib import sudosync_bootstrap as bootstrap  # noqa: E402
 from resources.lib import sudosync_core as sudosync_core  # noqa: E402
 from resources.lib.sudosync_i18n import tr  # noqa: E402
-from resources.lib.sudosync_v2.kodi_rpc import KodiRpcError, OperationAborted  # noqa: E402
+from resources.lib.sudosync_v2.kodi_rpc import (
+    KodiJsonRpcAdapter, KodiRpcError, LibraryChangedError, OperationAborted,
+)  # noqa: E402
 from resources.lib.sudosync_v2.runtime import ProcessLocalLockFactory, build_v2_runtime  # noqa: E402
 from resources.lib.sudosync_v2.session import SharedOperationCoordinator  # noqa: E402
 from resources.lib.sudosync_v2.storage import (  # noqa: E402
@@ -1042,6 +1044,278 @@ class TestAddonUpdater(unittest.TestCase):
                 sudosync_core._replace_with_retry(source, target, attempts=3, delay_ms=1)
         self.assertEqual(replace.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
+
+
+CFG_BASE = "smb://nas/Wideo/.KodiBridge"
+CFG_LOCK_DIR = CFG_BASE + "/system/config.json.lockdir"
+CFG_LOCK_INFO = CFG_LOCK_DIR + "/lock_info.json"
+
+
+class TestSharedConfigLock(unittest.TestCase):
+    """The lock folder of system/config.json when Kodi answers "created" for a folder that already exists."""
+
+    def setUp(self):
+        self.state = {"holder": None, "intruder": False, "release_after": 0, "sleeps": 0}
+        self.config_writes = []
+        for patcher in (
+            patch.object(sudosync_core, "addon_settings", return_value={"base_path": CFG_BASE}),
+            patch.object(sudosync_core, "ensure_remote_layout"),
+            patch.object(sudosync_core, "get_or_create_client_id", return_value="this-kodi"),
+            patch.object(sudosync_core, "_vfs_exists", side_effect=self._exists),
+            patch.object(sudosync_core, "_vfs_mkdirs", side_effect=self._mkdirs),
+            patch.object(sudosync_core, "_vfs_delete", side_effect=self._delete),
+            patch.object(sudosync_core, "_vfs_rmdir", return_value=True),
+            patch.object(sudosync_core, "_write_vfs_bytes", side_effect=self._write_token),
+            patch.object(sudosync_core, "_read_vfs_json", side_effect=self._read),
+            patch.object(sudosync_core, "_write_vfs_json",
+                         side_effect=lambda path, data: self.config_writes.append(data)),
+            patch.object(sudosync_core.xbmc, "sleep", side_effect=self._slept),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _exists(self, path):
+        if path in (CFG_LOCK_DIR, CFG_LOCK_INFO):
+            return self.state["holder"] is not None
+        return True  # the system folder and the configuration exist
+
+    def _mkdirs(self, path):
+        # xbmcvfs.mkdirs answers True also when the folder exists.
+        if self.state["holder"] is None:
+            self.state["holder"] = "this-kodi"
+        return True
+
+    def _write_token(self, path, payload):
+        self.assertEqual(path, CFG_LOCK_INFO)
+        self.state["holder"] = json.loads(payload)["client_id"]
+        if self.state["intruder"]:
+            # The other Kodi created the folder in the same moment and writes its token after ours.
+            self.state["intruder"] = False
+            self.state["holder"] = "other-kodi"
+            self.state["release_after"] = 2
+
+    def _read(self, path):
+        if path == CFG_LOCK_INFO:
+            return {"client_id": self.state["holder"], "timestamp": time.time()} if self.state["holder"] else None
+        return {"initialization": {"completed": True}}
+
+    def _delete(self, path):
+        self.state["holder"] = None
+        return True
+
+    def _slept(self, milliseconds):
+        self.state["sleeps"] += 1
+        if self.state["release_after"] and self.state["sleeps"] >= self.state["release_after"]:
+            self.state["holder"] = None
+            self.state["release_after"] = 0
+
+    def _run(self):
+        holders = []
+
+        def mutator(data):
+            holders.append(self.state["holder"])
+            data["touched"] = True
+            return True
+
+        path = sudosync_core.update_shared_config(mutator, CFG_BASE)
+        self.assertEqual(path, CFG_BASE + "/system/config.json")
+        return holders
+
+    def test_kodi_that_lost_the_folder_creation_waits_for_the_winner(self):
+        # Until 2.5.0 both Kodis held the lock on SMB and NFS and the later write
+        # of system/config.json replaced what the other had just stored.
+        self.state["intruder"] = True
+        holders = self._run()
+        self.assertEqual(holders, ["this-kodi"])
+        self.assertEqual(len(self.config_writes), 1)
+        self.assertIsNone(self.state["holder"])
+
+    def test_only_the_pause_is_added_when_nobody_else_is_there(self):
+        self.assertEqual(self._run(), ["this-kodi"])
+        self.assertEqual(self.state["sleeps"], 1)
+        self.assertIsNone(self.state["holder"])
+
+    def test_exclusive_create_does_not_pause(self):
+        # A Windows UNC path refuses an existing folder at the create itself: nothing to confirm.
+        with patch.object(sudosync_core, "_vfs_mkdir_atomic", return_value=(True, True)):
+            self.assertEqual(self._run(), ["this-kodi"])
+        self.assertEqual(self.state["sleeps"], 0)
+        self.assertIsNone(self.state["holder"])
+
+
+class TestStatusJsonWriters(unittest.TestCase):
+    """status.json is written by the service and by the settings script, each from its own thread."""
+
+    def setUp(self):
+        self.profile = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.profile, True)
+        for patcher in (
+            patch.object(sudosync_core, "_addon_profile_path", return_value=self.profile),
+            patch.object(sudosync_core, "addon_settings",
+                         return_value={"base_path": ID_BASE, "client_name": "Salon", "check_updates": True}),
+            patch.object(sudosync_core, "get_or_create_client_id", return_value="client-A"),
+            patch.object(sudosync_core, "get_kodi_info", return_value={"version": "21.0"}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _status(self):
+        with open(os.path.join(self.profile, "status.json"), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_writers_do_not_read_and_write_at_the_same_time(self):
+        # Until 2.5.0 every writer read the file, changed it and wrote it back with no lock:
+        # the later write silently dropped what the other had just stored.
+        active, overlaps = [], []
+        read_original = sudosync_core.read_local_status
+
+        def slow_read():
+            active.append(1)
+            try:
+                time.sleep(0.01)
+                if len(active) > 1:
+                    overlaps.append(len(active))
+                return read_original()
+            finally:
+                active.pop()
+
+        writers = [
+            lambda: sudosync_core.update_local_status_from_v2(v2_result={"status": "committed", "applied_count": 1}),
+            lambda: sudosync_core.record_github_update_check({"available": False}, now_epoch=1000.0),
+            lambda: sudosync_core.record_kodibridge_id_coverage({"missing": 1}),
+        ] * 2
+        with patch.object(sudosync_core, "read_local_status", side_effect=slow_read):
+            threads = [threading.Thread(target=writer) for writer in writers]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(overlaps, [])
+        status = self._status()
+        self.assertEqual(status["last_live_applied_items"], 1)
+        self.assertEqual(status["last_github_update_check_epoch"], 1000.0)
+        self.assertEqual(status["kodibridge_id_coverage"]["missing"], 1)
+
+    def test_declined_update_keeps_what_the_service_stored_meanwhile(self):
+        def check():
+            # While GitHub answers, the service stores the result of its cycle.
+            sudosync_core.record_kodibridge_id_coverage({"missing": 1})
+            return {"available": True, "version": "2.5.0", "current_version": "2.4.10"}
+
+        dialog = MagicMock()
+        dialog.yesno.return_value = False
+        with patch.object(sudosync_core, "find_github_update", side_effect=check), \
+                patch.object(sudosync_core.xbmcgui, "Dialog", return_value=dialog):
+            result = sudosync_core.maybe_check_github_update_daily(now_epoch=1800000000.0)
+        self.assertTrue(result["declined"])
+        status = self._status()
+        self.assertEqual(status["last_declined_github_version"], "2.5.0")
+        self.assertEqual(status["last_github_update_check_epoch"], 1800000000.0)
+        self.assertEqual(status["last_github_update_result"]["version"], "2.5.0")
+        self.assertEqual(status["kodibridge_id_coverage"]["missing"], 1)
+
+    def test_update_dialog_of_the_settings_script_records_the_check(self):
+        found = {"available": False, "version": "2.4.10", "current_version": "2.4.10"}
+        with patch.object(default_module, "find_github_update", return_value=found), \
+                patch.object(default_module.xbmcgui, "Dialog") as dialog:
+            default_module.update_dialog()
+        dialog.return_value.yesno.assert_not_called()
+        self.assertEqual(self._status()["last_github_update_result"], {
+            "available": False, "version": "2.4.10", "current_version": "2.4.10", "error": "",
+        })
+
+    def test_unchanged_coverage_is_not_written(self):
+        self.assertTrue(sudosync_core.record_kodibridge_id_coverage({"missing": 1}))
+        self.assertFalse(sudosync_core.record_kodibridge_id_coverage({"missing": 1}))
+        self.assertEqual(sudosync_core.record_kodibridge_id_coverage(None), False)
+
+
+class TestLibraryReadTwice(unittest.TestCase):
+    """A library changed while it is read can hand out one record twice with the total unchanged."""
+
+    @staticmethod
+    def _adapter(handler):
+        def transport(payload):
+            request = json.loads(payload)
+            return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": handler(request)})
+        return KodiJsonRpcAdapter(transport, page_size=2)
+
+    def test_movie_read_twice_is_refused(self):
+        # One movie was removed and another added during the read: the second page starts one record earlier.
+        def handler(request):
+            start = request["params"]["limits"]["start"]
+            page = {0: [1, 2], 2: [2, 3], 4: [4]}[start]
+            return {"movies": [{"movieid": movie_id} for movie_id in page],
+                    "limits": {"start": start, "end": start + 2, "total": 4}}
+
+        with self.assertRaises(LibraryChangedError):
+            self._adapter(handler).get_movies()
+
+    def test_episode_read_twice_is_refused(self):
+        def handler(request):
+            start = request["params"]["limits"]["start"]
+            page = {0: [7, 9], 2: [9, 11]}[start]
+            return {"episodes": [{"episodeid": episode_id} for episode_id in page],
+                    "limits": {"start": start, "end": start + 2, "total": 4}}
+
+        with self.assertRaises(LibraryChangedError):
+            self._adapter(handler).get_episodes()
+
+    def test_same_record_ids_in_different_collections_do_not_count(self):
+        def handler(request):
+            key = "movies" if request["method"] == "VideoLibrary.GetMovies" else "episodes"
+            id_key = "movieid" if key == "movies" else "episodeid"
+            return {key: [{id_key: 5}], "limits": {"start": 0, "end": 1, "total": 1}}
+
+        adapter = self._adapter(handler)
+        self.assertEqual([movie["movieid"] for movie in adapter.get_movies()], [5])
+        self.assertEqual([episode["episodeid"] for episode in adapter.get_episodes()], [5])
+
+
+class TestSettingsAndDialogs(unittest.TestCase):
+    def test_settings_that_did_nothing_are_gone(self):
+        # "Show notifications" described a toast removed in 2.4.3; auto_install_updates has no setting at all.
+        settings_xml = open(os.path.join(REPO_ROOT, "service.sudosync", "resources", "settings.xml"),
+                            "r", encoding="utf-8").read()
+        self.assertNotIn('id="notifications"', settings_xml)
+        addon = MagicMock()
+        addon.getSetting.side_effect = lambda key: {"client_name": "Salon"}.get(key, "")
+        with patch.object(sudosync_core.xbmcaddon, "Addon", return_value=addon):
+            settings = sudosync_core.addon_settings()
+        self.assertNotIn("notifications", settings)
+        self.assertNotIn("auto_install_updates", settings)
+        self.assertTrue(settings["check_updates"])
+
+    def test_version_guard_dialog_does_not_show_share_credentials(self):
+        # The user picked a ZIP on the share; the path carries the login and the password.
+        secret = "xiaomi:Tajne-Haslo"
+        cfg = {"schema_version": 1, "configuration": {"completed": True},
+               "network_settings": {"sudosync_id_enabled": False, "sudosync_id_prefix": "", "min_addon_version": "2.1.0"}}
+        dialog = MagicMock()
+        dialog.yesno.side_effect = [False, True]
+        dialog.browse.return_value = "smb://" + secret + "@192.0.2.10/Wideo/update.zip"
+        with patch.object(bootstrap, "_get_local_addon_version", return_value="2.0.0"), \
+                patch.object(bootstrap.xbmcgui, "Dialog", return_value=dialog), \
+                patch.object(sudosync_core, "install_update_from_zip_path",
+                             side_effect=IOError("Cannot copy smb://" + secret + "@192.0.2.10/Wideo/update.zip")):
+            allowed = bootstrap.enforce_network_version_guard(CFG_BASE + "/", cfg)
+        self.assertFalse(allowed)
+        shown = [call.args for call in dialog.ok.call_args_list]
+        self.assertEqual(len(shown), 2)
+        for title, message in shown:
+            self.assertNotIn(secret, message)
+            self.assertNotIn("Tajne-Haslo", message)
+
+    def test_read_write_test_message_does_not_show_share_credentials(self):
+        share = "smb://xiaomi:Tajne-Haslo@192.0.2.10/Wideo/.KodiBridge/"
+        with patch.object(bootstrap, "_bootstrap_win_unc", return_value=None), \
+                patch.object(bootstrap, "_b_exists", return_value=True), \
+                patch.object(bootstrap.xbmcvfs, "File", side_effect=OSError(share + " is offline")):
+            ok, message = bootstrap.test_vfs_rw(share)
+        self.assertFalse(ok)
+        self.assertIn("is offline", message)
+        self.assertNotIn("Tajne-Haslo", message)
+        self.assertNotIn("xiaomi", message)
 
 
 if __name__ == "__main__":

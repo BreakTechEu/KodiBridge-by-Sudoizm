@@ -428,8 +428,7 @@ class V2LocalStatusAndVfsTests(unittest.TestCase):
                         "client_name": "Salon",
                     }), \
                     patch.object(sudosync_core, "get_or_create_client_id", return_value="cid-12345"), \
-                    patch.object(sudosync_core, "get_kodi_info", return_value={"version": "21.0"}), \
-                    patch.object(sudosync_core, "get_network_sudosync_id_last_number", return_value=1201) as mock_last_num:
+                    patch.object(sudosync_core, "get_kodi_info", return_value={"version": "21.0"}):
                 v2_result = {
                     "status": "committed",
                     "applied_count": 5,
@@ -444,7 +443,6 @@ class V2LocalStatusAndVfsTests(unittest.TestCase):
                 }
                 status = sudosync_core.update_local_status_from_v2(v2_result=v2_result)
 
-                mock_last_num.assert_not_called()
                 self.assertIsNotNone(status)
                 self.assertEqual(status["client_id"], "cid-12345")
                 self.assertEqual(status["client_name"], "Salon")
@@ -472,8 +470,7 @@ class V2LocalStatusAndVfsTests(unittest.TestCase):
                         "client_name": "Salon",
                     }), \
                     patch.object(sudosync_core, "get_or_create_client_id", return_value="cid-12345"), \
-                    patch.object(sudosync_core, "get_kodi_info", return_value={"version": "21.0"}), \
-                    patch.object(sudosync_core, "get_network_sudosync_id_last_number", return_value=1) as mock_last_num:
+                    patch.object(sudosync_core, "get_kodi_info", return_value={"version": "21.0"}):
                 sudosync_core._write_local_json(os.path.join(temp_dir, "status.json"), {
                     "last_local_probe_at": "2026-10-01T00:00:00Z",
                     "last_local_probe_changed_items": 3,
@@ -482,7 +479,6 @@ class V2LocalStatusAndVfsTests(unittest.TestCase):
                 })
                 sudosync_core.update_local_status_from_v2(v2_result={"status": "committed", "applied_count": 3})
                 status = sudosync_core.update_local_status_from_v2(v2_result={"status": "no_changes", "applied_count": 0})
-                mock_last_num.assert_not_called()
 
                 for key in ("last_local_probe_at", "last_local_probe_changed_items", "live_waiting_clients"):
                     self.assertNotIn(key, status)

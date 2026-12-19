@@ -5,12 +5,14 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 # -------------------------------------------------------------------------
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 import zipfile
@@ -163,14 +165,22 @@ def _vfs_rename(src, dst):
 
 
 def _vfs_mkdir_atomic(path):
+    """Create a folder that serves as a lock. Returns (created, exclusive).
+
+    Only a Windows UNC path refuses an existing folder at the create itself.
+    xbmcvfs.mkdirs answers True also when the folder already exists (Kodi on
+    SMB and NFS), so there the caller has to confirm the ownership afterwards.
+    """
     unc = _core_win_unc(path)
     if unc is not None:
         try:
             os.mkdir(unc)
-            return True
+            return True, True
         except OSError:
-            return False
-    return not _vfs_exists(path) and _vfs_mkdirs(path)
+            return False, True
+    if _vfs_exists(path):
+        return False, False
+    return bool(_vfs_mkdirs(path)), False
 
 
 def _vfs_listdir(path):
@@ -355,15 +365,8 @@ def addon_settings():
     except Exception:
         interval = 900
     interval = min(3600, max(60, interval))
-    raw_notifications = addon.getSetting("notifications").strip().lower()
-    # Existing installations may not have persisted this setting yet. Treat an
-    # empty value as the documented/default ON state; only an explicit "false"
-    # disables synchronization notifications.
-    notifications = raw_notifications != "false"
     raw_check_updates = addon.getSetting("check_updates").strip().lower()
     check_updates = raw_check_updates != "false"
-    raw_auto_update = addon.getSetting("auto_install_updates").strip().lower()
-    auto_install_updates = raw_auto_update == "true"
     raw_live = addon.getSetting("live_sync_enabled").strip().lower()
     # 0.4 defaults to live sync ON, but writes are hard-gated by completed initialization.
     live_sync_enabled = raw_live != "false"
@@ -406,9 +409,7 @@ def addon_settings():
         "base_path": base,
         "client_name": name,
         "interval_seconds": interval,
-        "notifications": notifications,
         "check_updates": check_updates,
-        "auto_install_updates": auto_install_updates,
         "live_sync_enabled": live_sync_enabled,
         "live_poll_seconds": live_poll,
         "sudosync_id_enabled": sudosync_id_enabled,
@@ -460,6 +461,23 @@ def read_shared_config(base_path=None):
         raise IOError(tr(32301, exc))
 
 
+CONFIG_LOCK_SETTLE_MS = 500
+
+
+def _config_lock_is_mine(lock_info_path, client_id):
+    """After a pause: does the token in the lock folder name this Kodi?
+
+    The pause gives a second Kodi that created the folder in the same moment
+    the time to write its own token over ours.
+    """
+    xbmc.sleep(CONFIG_LOCK_SETTLE_MS)
+    try:
+        info = _read_vfs_json(lock_info_path) or {}
+    except Exception:
+        info = {}
+    return isinstance(info, dict) and str(info.get("client_id") or "") == str(client_id)
+
+
 def update_shared_config(mutator_func, base_path=None):
     if callable(base_path) and not callable(mutator_func):
         base_path, mutator_func = mutator_func, base_path
@@ -478,7 +496,8 @@ def update_shared_config(mutator_func, base_path=None):
     locked = False
     start = datetime.now(timezone.utc).timestamp()
     while True:
-        if _vfs_mkdir_atomic(lock_dir):
+        created, exclusive = _vfs_mkdir_atomic(lock_dir)
+        if created:
             # Direct (non-rotating) write: rename on SMB can fail and the lock file is disposable.
             try:
                 if _vfs_exists(lock_info_path):
@@ -486,6 +505,11 @@ def update_shared_config(mutator_func, base_path=None):
                 _write_vfs_bytes(lock_info_path, json.dumps({"client_id": my_client_id, "timestamp": datetime.now(timezone.utc).timestamp()}))
             except Exception as exc:
                 log("Nie udalo sie zapisac lock_info.json (kontynuacja z blokada katalogowa): {}".format(exc), xbmc.LOGWARNING)
+            if not exclusive and not _config_lock_is_mine(lock_info_path, my_client_id):
+                # Until 2.5.0 two Kodis on SMB or NFS could both take this lock:
+                # xbmcvfs.mkdirs answers True for a folder that already exists.
+                # The token written last names the owner; this Kodi waits for it.
+                continue
             locked = True
             break
             
@@ -1144,15 +1168,7 @@ def maybe_check_github_update_daily(now_epoch=None, ask_and_install=True, force=
     result = find_github_update()
     target_version = str(result.get("version") or "").strip()
     declined_version = str(local_status.get("last_declined_github_version") or "").strip()
-    local_status["last_github_update_check_epoch"] = now
-    local_status["last_github_update_check_at"] = utc_now()
-    local_status["last_github_update_result"] = {
-        "available": bool(result.get("available")),
-        "version": target_version,
-        "current_version": str(result.get("current_version") or ""),
-        "error": str(result.get("error") or ""),
-    }
-    _write_local_json(os.path.join(_addon_profile_path(), "status.json"), local_status)
+    record_github_update_check(result, now)
 
     if result.get("available") and ask_and_install:
         if not force and target_version and target_version == declined_version:
@@ -1171,11 +1187,12 @@ def maybe_check_github_update_daily(now_epoch=None, ask_and_install=True, force=
                 log("GitHub update installation failed: {}".format(exc), xbmc.LOGERROR)
                 xbmcgui.Dialog().ok(
                     tr(32324),
-                    tr(32325, exc),
+                    tr(32325, mask_vfs_credentials(exc)),
                 )
         elif target_version:
-            local_status["last_declined_github_version"] = target_version
-            _write_local_json(os.path.join(_addon_profile_path(), "status.json"), local_status)
+            def _declined(status):
+                status["last_declined_github_version"] = target_version
+            update_local_status(_declined)
             result["declined"] = True
     return result
 
@@ -1595,8 +1612,8 @@ def record_kodibridge_id_coverage(coverage):
     """Store the KodiBridge ID coverage in status.json (only when it changed)."""
     if not isinstance(coverage, dict):
         return False
-    try:
-        status = read_local_status()
+
+    def _store(status):
         stored = dict(coverage)
         previous = status.get("kodibridge_id_coverage") if isinstance(status, dict) else None
         if isinstance(previous, dict):
@@ -1606,15 +1623,88 @@ def record_kodibridge_id_coverage(coverage):
                 return False
         stored["checked_at"] = utc_now()
         status["kodibridge_id_coverage"] = stored
-        _write_local_json(os.path.join(_addon_profile_path(), "status.json"), status)
-        return True
+
+    return update_local_status(_store)
+
+
+_LOCAL_STATUS_LOCK = threading.Lock()
+LOCAL_STATUS_LOCK_SECONDS = 5.0
+
+
+@contextlib.contextmanager
+def _local_status_locked():
+    """One writer at a time for status.json.
+
+    The service and the settings script run as separate threads of one Kodi
+    and both read the file, change it and write it back. Until 2.5.0 the later
+    write silently dropped what the other had just stored.
+    """
+    with _LOCAL_STATUS_LOCK:
+        handle = None
+        try:
+            from resources.lib.sudosync_v2.local_service_guard import _PlatformFileLock
+            handle = open(os.path.join(_addon_profile_path(), "status.json.lock"), "a+b")
+            platform_lock = _PlatformFileLock()
+            deadline = time.monotonic() + LOCAL_STATUS_LOCK_SECONDS
+            while not platform_lock.acquire(handle):
+                if time.monotonic() >= deadline:
+                    log("status.json is still written elsewhere; continuing without the file lock.", xbmc.LOGWARNING)
+                    break
+                time.sleep(0.05)
+        except Exception as exc:
+            # No file lock possible (e.g. a profile that cannot be written): the lock of this process still holds.
+            log("Cannot lock status.json: {}".format(exc), xbmc.LOGDEBUG)
+        try:
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+
+
+def update_local_status(mutator):
+    """Change status.json under a lock: read, let ``mutator(status)`` change it, write it back.
+
+    Returns True when written, False when the mutator answered False (nothing to write), None on an error.
+    """
+    try:
+        with _local_status_locked():
+            status = read_local_status()
+            if mutator(status) is False:
+                return False
+            _write_local_json(os.path.join(_addon_profile_path(), "status.json"), status)
+            return True
     except Exception as exc:
-        log("Cannot record KodiBridge ID coverage: {}".format(exc), xbmc.LOGDEBUG)
-        return False
+        log("Cannot update status.json: {}".format(exc), xbmc.LOGWARNING)
+        return None
+
+
+def record_github_update_check(result, now_epoch=None):
+    """Store in status.json when the GitHub check ran and what it found."""
+    result = result if isinstance(result, dict) else {}
+
+    def _record(status):
+        status["last_github_update_check_epoch"] = time.time() if now_epoch is None else float(now_epoch)
+        status["last_github_update_check_at"] = utc_now()
+        status["last_github_update_result"] = {
+            "available": bool(result.get("available")),
+            "version": str(result.get("version") or ""),
+            "current_version": str(result.get("current_version") or ""),
+            "error": str(result.get("error") or ""),
+        }
+
+    return update_local_status(_record)
 
 
 def update_local_status_from_v2(v2_result=None, published_snapshot=None, candidate_snapshot=None, error=None):
     """Update status.json immediately from v2 runtime results."""
+    with _local_status_locked():
+        return _update_local_status_from_v2(v2_result, published_snapshot, candidate_snapshot, error)
+
+
+def _update_local_status_from_v2(v2_result, published_snapshot, candidate_snapshot, error):
     try:
         status = read_local_status()
         settings = addon_settings()
@@ -1767,20 +1857,6 @@ def _extract_sudosync_id_number(value):
     return 0
 
 
-def _max_sudosync_id_number_from_records(records):
-    max_num = 0
-    for rec in records or []:
-        if not isinstance(rec, dict):
-            continue
-        for key in ("ids", "uniqueid"):
-            ids_obj = rec.get(key)
-            if isinstance(ids_obj, dict):
-                num = _extract_sudosync_id_number(ids_obj.get("sudosync"))
-                if num > max_num:
-                    max_num = num
-    return max_num
-
-
 def _nfo_raw_has_sudosync_id(raw_bytes, kind=None):
     """Inspect raw NFO bytes and return (has_sudosync_id, extracted_ids_dict)."""
     if not raw_bytes:
@@ -1812,259 +1888,6 @@ def _nfo_raw_has_sudosync_id(raw_bytes, kind=None):
             ids["imdb"] = legacy.strip()
     has_sudosync = bool(ids.get("sudosync") and str(ids["sudosync"]).strip())
     return has_sudosync, ids
-
-
-def get_network_sudosync_id_last_number(base_path=None, local_records=None):
-    """Return the highest sequential SudoSync ID number known across local and network state."""
-    max_num = _max_sudosync_id_number_from_records(local_records)
-    try:
-        addon = xbmcaddon.Addon(ADDON_ID)
-        local_setting = _safe_int(addon.getSetting("sudosync_id_last_number"), 0)
-        if local_setting > max_num:
-            max_num = local_setting
-    except Exception:
-        pass
-
-    try:
-        status_path = os.path.join(_addon_profile_path(), "status.json")
-        status_data = _read_local_json(status_path)
-        if isinstance(status_data, dict):
-            status_num = _safe_int(status_data.get("sudosync_id_last_number"), 0)
-            if status_num > max_num:
-                max_num = status_num
-    except Exception:
-        pass
-
-    try:
-        base = base_path
-        if base is None:
-            base = addon_settings().get("base_path") or ""
-        base = str(base or "").strip()
-    except Exception:
-        base = ""
-
-    if base:
-        base_norm = base.rstrip("/") + "/"
-        try:
-            cfg_path = base_norm + "SudoSync.cfg"
-            if xbmcvfs.exists(cfg_path):
-                cfg_data = _read_vfs_json(cfg_path)
-                if isinstance(cfg_data, dict):
-                    net = cfg_data.get("network_settings")
-                    if isinstance(net, dict):
-                        cfg_num = _safe_int(net.get("sudosync_id_last_number"), 0)
-                        if cfg_num > max_num:
-                            max_num = cfg_num
-        except Exception:
-            pass
-
-        try:
-            shared_path = _shared_config_path(base_norm)
-            if xbmcvfs.exists(shared_path):
-                shared_data = _read_vfs_json(shared_path)
-                if isinstance(shared_data, dict):
-                    sh_num = _safe_int(shared_data.get("sudosync_id_last_number"), 0)
-                    if sh_num > max_num:
-                        max_num = sh_num
-                    sh_net = shared_data.get("network_settings")
-                    if isinstance(sh_net, dict):
-                        sh_net_num = _safe_int(sh_net.get("sudosync_id_last_number"), 0)
-                        if sh_net_num > max_num:
-                            max_num = sh_net_num
-        except Exception:
-            pass
-
-        for subdir in ("clients", "snapshots"):
-            try:
-                dir_path = _join_vfs(base_norm, subdir)
-                if not _vfs_exists(dir_path):
-                    continue
-                _dirs, files = _vfs_listdir(dir_path)
-                if not isinstance(files, (list, tuple)):
-                    continue
-                for filename in files:
-                    if not isinstance(filename, str) or not filename.lower().endswith(".json"):
-                        continue
-                    try:
-                        snap = _read_vfs_json(dir_path + filename)
-                        if isinstance(snap, dict):
-                            snap_records = []
-                            for col in ("movies", "episodes"):
-                                items = snap.get(col)
-                                if isinstance(items, list):
-                                    snap_records.extend(items)
-                            snap_num = _max_sudosync_id_number_from_records(snap_records)
-                            if snap_num > max_num:
-                                max_num = snap_num
-                    except Exception:
-                        continue
-            except Exception:
-                continue
-
-    return max(0, max_num)
-
-
-def persist_network_sudosync_id_last_number(last_number, base_path=None, s=None):
-    """Persist the highest used sequential SudoSync ID number locally and on the shared NAS.
-
-    Updates SudoSync.cfg (network_settings.sudosync_id_last_number) and system/config.json
-    atomically inside the shared config lock (update_shared_config), preserving monotonicity.
-    Returns the actually persisted number, or raises IOError on NAS write failure when base_path is set.
-    """
-    base = base_path if base_path is not None else s
-    if base is None:
-        try:
-            base = addon_settings().get("base_path") or ""
-        except Exception:
-            base = ""
-    base = str(base or "").strip()
-
-    target_num = max(0, _safe_int(last_number, 0))
-    try:
-        current_known = get_network_sudosync_id_last_number(base_path=base)
-        if current_known > target_num:
-            target_num = current_known
-    except Exception:
-        pass
-
-    try:
-        addon = xbmcaddon.Addon(ADDON_ID)
-        cur_local = _safe_int(addon.getSetting("sudosync_id_last_number"), 0)
-        if cur_local > target_num:
-            target_num = cur_local
-    except Exception:
-        pass
-
-    try:
-        status_path = os.path.join(_addon_profile_path(), "status.json")
-        existing_status = _read_local_json(status_path)
-        if isinstance(existing_status, dict):
-            cur_status = _safe_int(existing_status.get("sudosync_id_last_number"), 0)
-            if cur_status > target_num:
-                target_num = cur_status
-    except Exception:
-        pass
-
-    actual_persisted = [target_num]
-
-    if base:
-        base_norm = base.rstrip("/") + "/"
-        cfg_path = base_norm + "SudoSync.cfg"
-
-        def _mutator(shared_data):
-            # 1. Inspect and update SudoSync.cfg inside the shared lock
-            cur_cfg_num = 0
-            cfg_obj = None
-            if xbmcvfs.exists(cfg_path):
-                try:
-                    cfg_obj = _read_vfs_json(cfg_path)
-                    if isinstance(cfg_obj, dict):
-                        net = cfg_obj.setdefault("network_settings", {})
-                        if isinstance(net, dict):
-                            cur_cfg_num = _safe_int(net.get("sudosync_id_last_number"), 0)
-                except Exception as exc:
-                    log("Błąd odczytu SudoSync.cfg podczas aktualizacji licznika: {}".format(exc), xbmc.LOGWARNING)
-
-            actual_persisted[0] = max(actual_persisted[0], cur_cfg_num)
-
-            # 2. Inspect and update system/config.json inside the shared lock
-            cur_sh = _safe_int(shared_data.get("sudosync_id_last_number"), 0)
-            net_sh = shared_data.setdefault("network_settings", {})
-            cur_net = _safe_int(net_sh.get("sudosync_id_last_number"), 0) if isinstance(net_sh, dict) else 0
-
-            actual_persisted[0] = max(actual_persisted[0], cur_sh, cur_net)
-            final_val = actual_persisted[0]
-
-            # Write to SudoSync.cfg if needed
-            if isinstance(cfg_obj, dict):
-                net = cfg_obj.setdefault("network_settings", {})
-                if isinstance(net, dict):
-                    if final_val > cur_cfg_num:
-                        net["sudosync_id_last_number"] = final_val
-                        _write_vfs_json(cfg_path, cfg_obj)
-
-            # Update system/config.json
-            shared_data["sudosync_id_last_number"] = final_val
-            if isinstance(net_sh, dict):
-                net_sh["sudosync_id_last_number"] = final_val
-
-            return True
-
-        try:
-            update_shared_config(_mutator, base_norm)
-        except Exception as exc:
-            log("Błąd atomowej synchronizacji licznika SudoSync ID na NAS: {}".format(exc), xbmc.LOGERROR)
-            raise IOError(tr(32326, exc))
-
-    final_saved = actual_persisted[0]
-
-    try:
-        addon = xbmcaddon.Addon(ADDON_ID)
-        cur_local = _safe_int(addon.getSetting("sudosync_id_last_number"), 0)
-        if final_saved > cur_local:
-            addon.setSetting("sudosync_id_last_number", str(final_saved))
-    except Exception:
-        pass
-
-    try:
-        status_path = os.path.join(_addon_profile_path(), "status.json")
-        existing_status = _read_local_json(status_path)
-        if isinstance(existing_status, dict):
-            if final_saved > _safe_int(existing_status.get("sudosync_id_last_number"), 0):
-                existing_status["sudosync_id_last_number"] = final_saved
-                _write_local_json(status_path, existing_status)
-    except Exception:
-        pass
-
-    return final_saved
-
-
-def get_or_sync_network_id_and_alias(base_path=None):
-    addon = xbmcaddon.Addon(ADDON_ID)
-    settings = addon_settings()
-    base = base_path or settings["base_path"]
-    config = read_shared_config(base)
-    
-    local_prefix = addon.getSetting("sudosync_id_prefix").strip()
-    last_synced = addon.getSetting("sudosync_id_prefix_last_synced").strip()
-    network_id = config.get("sudosync_network_id")
-    if not network_id:
-        if local_prefix:
-            generated_id = local_prefix
-        else:
-            import random, string
-            generated_id = "NET-" + "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(4))
-        
-        def mutator1(cfg):
-            if not cfg.get("sudosync_network_id"):
-                cfg["sudosync_network_id"] = generated_id
-                cfg["sudosync_network_alias"] = local_prefix or generated_id
-                cfg["sudosync_network_alias_ts"] = utc_now()
-                return True
-            return False
-            
-        update_shared_config(mutator1, base)
-        config = read_shared_config(base)
-        network_id = config.get("sudosync_network_id") or generated_id
-        alias = config.get("sudosync_network_alias") or local_prefix or network_id
-        addon.setSetting("sudosync_id_prefix", alias)
-        addon.setSetting("sudosync_id_prefix_last_synced", alias)
-        return network_id
-        
-    shared_alias = config.get("sudosync_network_alias", "")
-    
-    if local_prefix != last_synced:
-        def mutator2(cfg):
-            cfg["sudosync_network_alias"] = local_prefix
-            cfg["sudosync_network_alias_ts"] = utc_now()
-            return True
-        update_shared_config(mutator2, base)
-        addon.setSetting("sudosync_id_prefix_last_synced", local_prefix)
-    elif shared_alias != local_prefix:
-        addon.setSetting("sudosync_id_prefix", shared_alias)
-        addon.setSetting("sudosync_id_prefix_last_synced", shared_alias)
-        
-    return network_id
 
 
 def _build_created_nfo_xml(kind, title_text, full_id):
