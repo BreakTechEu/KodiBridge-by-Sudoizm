@@ -45,21 +45,42 @@ and update-in-place behavior.
   separately reviewed migration explicitly removes it.
 - Local ZIP installation validates the archive's internal add-on manifest and
   version; the external filename does not replace those checks.
-- The repository currently has test workflows but no automated release-ZIP
-  packaging workflow. Build and inspect the archive before attaching it to a
-  GitHub Release. Do not claim a release ZIP has been built or tested unless
-  that work was actually performed.
+- The repository has test workflows and one packaging tool. `tools/build_release_zip.py`
+  builds the package from a git commit and `tests/test_release_package.py` runs it
+  in CI on `HEAD`; there is no workflow that publishes a release. Inspect the archive
+  before attaching it to a GitHub Release. Do not claim a release ZIP has been built
+  or tested unless that work was actually performed.
+
+## Building the package
+
+```
+python -I tools/build_release_zip.py --commit <tag or commit> --version X.Y.Z
+```
+
+The tool takes exactly the files git tracks under `service.sudosync/`, so nothing
+from the working tree (caches, backups, unfinished edits) gets in. One commit
+gives the same ZIP on the same Python and zlib: sorted names, the commit time as
+the file time, no data of the building machine. The result is checked before it
+is written: everything under `service.sudosync/`, no folder entries, `addon.xml`
+with the requested version, no Windows line endings in text files, every `.py`
+compiles. The output goes to `dist/` (ignored by git) together with
+`kodibridge-by-sudoizm-X.Y.Z.zip.sha256`. Without `--commit` the package is built
+from `HEAD`; uncommitted changes are not part of it.
 
 ## Release checklist
 
-1. Confirm the version in `service.sudosync/addon.xml`.
-2. Build the ZIP with `service.sudosync/` at the archive root.
-3. Name the archive `kodibridge-by-sudoizm-X.Y.Z.zip`.
+1. Confirm the version in `service.sudosync/addon.xml`, both READMEs and the top
+   of `service.sudosync/CHANGELOG.md` (the packaging test refuses to disagree).
+2. Run the tests: `python -m compileall -q service.sudosync tests tools` and
+   `python -m unittest discover -s tests`.
+3. Build the ZIP from the tagged commit:
+   `python -I tools/build_release_zip.py --commit <tag> --version X.Y.Z`.
 4. Inspect the archive contents and confirm `addon.xml` declares the same
    version and ID `service.sudosync`.
-5. Calculate the SHA-256 digest from the final ZIP; if publishing a sidecar,
-   ensure it names the same ZIP and contains the correct digest.
-6. Attach the new assets to the matching GitHub Release without altering
-   historical release assets.
+5. Take the SHA-256 digest from the `.sha256` sidecar; it names the ZIP and
+   contains the digest of that exact file.
+6. Attach the new assets (ZIP and sidecar) to the matching GitHub Release
+   without altering historical release assets, and put the digest in the
+   release notes.
 7. Run the updater unit tests, including coverage for both branded and legacy
    ZIP filenames.
