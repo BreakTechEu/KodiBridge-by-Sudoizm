@@ -11,7 +11,6 @@ from __future__ import absolute_import, division, print_function
 import atexit
 import os
 import re
-import threading
 import time
 
 import xbmc
@@ -53,9 +52,6 @@ from resources.lib.sudosync_core import (
 # KodiBridge IDs renumbered by the duplicate repair from it.
 _SHARED_VIEW = {"data": None}
 _HAS_ACTIVE_LEASE = {"held": False}
-# Set by the heartbeat thread when the lease is lost while a step of the loop
-# runs; the step stops at its next abort check.
-_LEASE_LOST_WHILE_BUSY = {"lost": False}
 
 
 def _drop_nfo_identifier_cache(v2_runtime, reason):
@@ -616,15 +612,12 @@ def _cycle_abort(monitor):
     A cycle that started just before a scan (e.g. the startup scan of Kodi)
     stops at the next item instead of reading the library while it changes;
     the loop runs it again after the scan and the ID assignment. Kodi is
-    asked about the scan at most once per SCAN_CHECK_INTERVAL. A cycle also
-    stops when the active-Kodi lease is lost while it runs.
+    asked about the scan at most once per SCAN_CHECK_INTERVAL.
     """
     state = {"asked_at": None, "scanning": False}
 
     def check():
         if monitor.abortRequested() is True:
-            return True
-        if _LEASE_LOST_WHILE_BUSY["lost"]:
             return True
         if getattr(monitor, "scanning", False) is True or _library_cleaning(monitor):
             return True
@@ -847,10 +840,6 @@ def _run_live_cycle(
                 publish_local=collect_local,
             )
     except Exception as exc:
-        if _LEASE_LOST_WHILE_BUSY["lost"]:
-            # Another Kodi took over or the lease expired: the loop handles it.
-            log("V2 live sync stopped: the active Kodi lease was lost.", xbmc.LOGINFO)
-            return {"busy": True, "lease_lost": True, "v2": None, "applied_items": 0}
         if sync_failure_is_transient(exc):
             # Not a failure: the library is being changed (e.g. the startup
             # scan of Kodi). Retried shortly, without the error window.
@@ -877,9 +866,6 @@ def _run_live_cycle(
             # Not a failure: the cycle runs again after the scan and the ID assignment.
             log("V2 live sync postponed: the video library is being scanned or cleaned.", xbmc.LOGINFO)
             return {"busy": True, "library_changing": True, "v2": None, "applied_items": 0}
-        if _LEASE_LOST_WHILE_BUSY["lost"]:
-            log("V2 live sync stopped: the active Kodi lease was lost.", xbmc.LOGINFO)
-            return {"busy": True, "lease_lost": True, "v2": None, "applied_items": 0}
     if v2_status in ("committed", "no_changes"):
         _clear_sync_failure()
     if v2_status == "blocked":
@@ -909,121 +895,6 @@ def _is_playing_video():
         return bool(xbmc.Player().isPlayingVideo())
     except Exception:
         return False
-
-
-# How often the files of old transactions are looked for (the store itself
-# prunes at most once an hour).
-PRUNE_INTERVAL_SECONDS = 3600
-
-
-def _prune_old_transactions(v2_runtime, now):
-    """Remove backups and journals of transactions older than the retention. Never fails the loop."""
-    prune = getattr(getattr(v2_runtime, "transaction_store", None), "prune_old_sessions", None)
-    if not callable(prune):
-        return
-    try:
-        summary = prune(now_epoch=now)
-    except Exception as exc:
-        log("Old transaction files not removed: {}".format(exc), xbmc.LOGWARNING)
-        return
-    if isinstance(summary, dict) and summary.get("deleted_sessions"):
-        log("Removed the files of {} transaction(s) older than the retention ({} file(s)).".format(
-            summary.get("deleted_sessions"), summary.get("deleted_files")), xbmc.LOGINFO)
-
-
-# How often the lease is refreshed (the loop between its steps, the heartbeat
-# thread while a step runs) and how long the service waits before it tries to
-# hold the lease again.
-LEASE_REFRESH_SECONDS = 60
-LEASE_RETRY_SECONDS = 30
-
-
-class _LeaseHeartbeat(object):
-    """Refreshes the active-Kodi lease while the service loop is busy.
-
-    The loop refreshes the lease every 60 s between its steps. A sync cycle of
-    a large library, the KodiBridge ID assignment after a scan and a dialog
-    left open keep the loop busy for longer than the lease lasts (180 s); this
-    thread refreshes the lease then, and only then. When the lease is lost it
-    calls ``on_lost`` once, which stops the running step at its next abort
-    check.
-    """
-
-    def __init__(self, base_path, on_lost, refresh=None, due=None,
-                 interval=LEASE_REFRESH_SECONDS, tick=5.0):
-        from resources.lib.sudosync_bootstrap import lease_refresh_due, refresh_network_active_kodi_lease
-        self._base_path = base_path
-        self._on_lost = on_lost
-        self._refresh = refresh or refresh_network_active_kodi_lease
-        self._due = due or lease_refresh_due
-        self._interval = interval
-        self._tick = tick
-        self._stop = threading.Event()
-        self._thread = None
-
-    def start(self):
-        if self._thread is not None:
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="KodiBridgeLeaseHeartbeat")
-        self._thread.daemon = True
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        thread, self._thread = self._thread, None
-        if thread is not None:
-            thread.join(5.0)
-
-    def _run(self):
-        while not self._stop.wait(self._tick):
-            try:
-                if not self._due(self._interval):
-                    continue
-                base_path = self._base_path() if callable(self._base_path) else self._base_path
-                if self._refresh(base_path) is False:
-                    log("Aktywne Kodi straciło dzierżawę podczas trwającego kroku.", xbmc.LOGWARNING)
-                    self._on_lost()
-                    return
-            except Exception as exc:
-                log("Odświeżanie dzierżawy w tle nieudane: {}".format(exc), xbmc.LOGWARNING)
-
-
-def _notify_lost_lease():
-    try:
-        xbmcgui.Dialog().notification(
-            "KodiBridge",
-            tr(32216),
-            xbmcgui.NOTIFICATION_WARNING,
-            5000,
-        )
-    except Exception:
-        pass
-
-
-def _regain_active_lease(base_path):
-    """Hold the active-Kodi lease again after it was lost and no newer version is required.
-
-    Returns True when this Kodi holds the lease again, "peer" when another Kodi
-    holds it, False when the shared folder is still unreachable (or the lease
-    cannot be written). Shows no dialog.
-    """
-    from resources.lib.sudosync_bootstrap import acquire_network_active_kodi_lease, find_active_peer_kodi
-    try:
-        peer = find_active_peer_kodi(base_path)
-    except Exception as exc:
-        log("Nie można sprawdzić dzierżawy aktywnego Kodi: {}".format(exc), xbmc.LOGWARNING)
-        peer = None
-    if peer:
-        log("Dzierżawę aktywnego Kodi trzyma inne urządzenie: {} (id={}).".format(peer[1], peer[0]),
-            xbmc.LOGWARNING)
-        return "peer"
-    try:
-        if acquire_network_active_kodi_lease(base_path):
-            return True
-    except Exception as exc:
-        log("Nie udało się odnowić dzierżawy aktywnego Kodi: {}".format(exc), xbmc.LOGWARNING)
-    return False
 
 
 def run_service_guarded(service_guard, runner):
@@ -1066,14 +937,6 @@ def _run_service_loop():
     settings = addon_settings()
     base_for_lease = settings.get("base_path", "")
     conflict_check = None
-
-    def _lease_lost_while_busy():
-        _HAS_ACTIVE_LEASE["held"] = False
-        _LEASE_LOST_WHILE_BUSY["lost"] = True
-
-    # Refreshes the lease while a step of the loop keeps it busy.
-    heartbeat = _LeaseHeartbeat(lambda: base_for_lease, _lease_lost_while_busy)
-    heartbeat.start()
     try:
         if settings.get("check_updates", True):
             try:
@@ -1149,7 +1012,6 @@ def _run_service_loop():
         last_snapshot = 0.0
         last_live_poll = 0.0
         last_lease_refresh = 0.0
-        last_prune = 0.0
         live_retry_not_before = 0.0
         # dirty_seq already covered by a snapshot published during playback.
         playback_published_seq = -1
@@ -1210,50 +1072,20 @@ def _run_service_loop():
         except Exception as exc:
             log("Startup synchronization failed: {}".format(exc), xbmc.LOGERROR)
 
-        # True while the shared folder is unreachable and the service waits for it.
-        lease_suspended = False
-
-        # This version has started: the previous one, put aside by the self-update, is no longer needed.
-        from resources.lib.sudosync_core import remove_addon_update_backup
-        remove_addon_update_backup()
-
         while not monitor.abortRequested():
             if activity.quit_boundary(monitor):
                 break
-            if lease_suspended:
-                # The folder was unreachable for longer than the lease lasts:
-                # wait, then try to hold the lease again.
-                if monitor.waitForAbort(LEASE_RETRY_SECONDS):
-                    break
-                held = _regain_active_lease(base_for_lease)
-                if held == "peer":
-                    _notify_lost_lease()
-                    break
-                if held is True:
-                    lease_suspended = False
-                    _HAS_ACTIVE_LEASE["held"] = True
-                    _LEASE_LOST_WHILE_BUSY["lost"] = False
-                    last_lease_refresh = time.time()
-                    last_live_poll = 0.0
-                    heartbeat.start()
-                    log("Folder współdzielony znowu dostępny: dzierżawa odzyskana, synchronizacja wznowiona.", xbmc.LOGINFO)
-                continue
             now = time.time()
             try:
                 settings = addon_settings()
                 base_for_lease = settings.get("base_path") or base_for_lease
-                if _LEASE_LOST_WHILE_BUSY["lost"]:
-                    # The heartbeat lost the lease while a step ran: look at it now.
-                    last_lease_refresh = 0.0
-                if (now - last_lease_refresh) >= LEASE_REFRESH_SECONDS:
+                if (now - last_lease_refresh) >= 60:
                     lease_ok = refresh_network_active_kodi_lease(base_for_lease, now_epoch=now)
                     last_lease_refresh = now
-                    if lease_ok:
-                        _LEASE_LOST_WHILE_BUSY["lost"] = False
                     if not lease_ok:
                         _HAS_ACTIVE_LEASE["held"] = False
                         log(
-                            "Wykryto inne aktywne Kodi w sieci lub nowszą wymaganą wersję wtyczki — utrata dzierżawy.",
+                            "Wykryto inne aktywne Kodi w sieci lub nowszą wymaganą wersję wtyczki — utrata dzierżawy. Zatrzymuję usługę.",
                             xbmc.LOGWARNING,
                         )
                         try:
@@ -1274,36 +1106,17 @@ def _run_service_loop():
                                 enforce_network_version_guard(base_for_lease, net_cfg)
                             except Exception as exc:
                                 log("Version guard dialog failed: {}".format(exc), xbmc.LOGWARNING)
-                            break
-                        # No newer version: another Kodi holds the lease, or the
-                        # shared folder was unreachable for longer than the lease
-                        # lasts (e.g. the NAS restarted).
-                        held = _regain_active_lease(base_for_lease)
-                        if held is True:
-                            _HAS_ACTIVE_LEASE["held"] = True
-                            _LEASE_LOST_WHILE_BUSY["lost"] = False
-                            last_live_poll = 0.0
-                            log("Dzierżawa aktywnego Kodi odzyskana; synchronizacja działa dalej.", xbmc.LOGINFO)
-                            continue
-                        if held == "peer":
-                            _notify_lost_lease()
-                            break
-                        # Until 2.5.0 the service stopped here for good. It now
-                        # waits for the folder and holds the lease again.
-                        lease_suspended = True
-                        heartbeat.stop()
-                        log("Folder współdzielony jest niedostępny dłużej niż trwa dzierżawa: czekam na niego i wznawię synchronizację.",
-                            xbmc.LOGWARNING)
-                        try:
-                            xbmcgui.Dialog().notification(
-                                "KodiBridge",
-                                tr(32225),
-                                xbmcgui.NOTIFICATION_WARNING,
-                                7000,
-                            )
-                        except Exception:
-                            pass
-                        continue
+                        else:
+                            try:
+                                xbmcgui.Dialog().notification(
+                                    "KodiBridge",
+                                    tr(32216),
+                                    xbmcgui.NOTIFICATION_WARNING,
+                                    5000,
+                                )
+                            except Exception:
+                                pass
+                        break
                 snapshot_interval = settings["interval_seconds"]
                 live_poll = settings.get("live_poll_seconds", 60)
                 if shared_cache is None or (now - shared_read_at) >= SHARED_CONFIG_REFRESH_SECONDS:
@@ -1561,10 +1374,6 @@ def _run_service_loop():
                             monitor.playback_dirty = False
                             monitor.user_update_dirty = False
 
-                if (now - last_prune) >= 3600 and not _is_playing_video():
-                    last_prune = now
-                    _prune_old_transactions(v2_runtime, now)
-
                 if settings.get("check_updates", True) and not _is_playing_video():
                     try:
                         gh_upd = maybe_check_github_update_daily(now_epoch=now, ask_and_install=True)
@@ -1586,8 +1395,6 @@ def _run_service_loop():
                 break
     finally:
         _HAS_ACTIVE_LEASE["held"] = False
-        _LEASE_LOST_WHILE_BUSY["lost"] = False
-        heartbeat.stop()
         # The background progress bar of a pending conflict check belongs to
         # this process; close it when the service stops for any reason.
         try:

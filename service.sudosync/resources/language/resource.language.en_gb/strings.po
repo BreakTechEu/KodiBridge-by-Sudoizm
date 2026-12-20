@@ -781,10 +781,6 @@ msgctxt "#32224"
 msgid "A copy of the log could not be saved on the NAS."
 msgstr "A copy of the log could not be saved on the NAS."
 
-msgctxt "#32225"
-msgid "The shared folder does not respond. KodiBridge waits for it and resumes synchronization on its own."
-msgstr "The shared folder does not respond. KodiBridge waits for it and resumes synchronization on its own."
-
 msgctxt "#32300"
 msgid "Invalid config.json format"
 msgstr "Invalid config.json format"

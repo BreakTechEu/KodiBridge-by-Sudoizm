@@ -207,12 +207,10 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
     kept_ids = {"movie": [], "episode": []}
     for media_type, source in (("movie", movies), ("episode", episodes)):
         def _item_ids(item, index=0):
-            # A record that cannot be read stops the whole snapshot: name it,
-            # so the user knows which one to look at.
             try:
                 return _identifiers(item)
             except SnapshotBuildError as exc:
-                raise SnapshotBuildError("{} ({})".format(exc, _describe_item(media_type, item, index)))
+                raise SnapshotBuildError("{} ({})".format(exc, _describe_item(media_type, item, index)), cause=exc.cause)
 
         if media_type == "episode":
             sudo_counts = {}
@@ -422,7 +420,7 @@ def build_snapshot(movies, episodes, client_id, client_name, previous_snapshot=N
             try:
                 state = _state(item)
             except SnapshotBuildError as exc:
-                raise SnapshotBuildError("{} ({})".format(exc, _describe_item(media_type, item, index)))
+                raise SnapshotBuildError("{} ({})".format(exc, _describe_item(media_type, item, index)), cause=exc.cause)
             versions = _record_versions(
                 state,
                 prior,

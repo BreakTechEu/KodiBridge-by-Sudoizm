@@ -129,7 +129,12 @@ def build(repo, output_dir, commit="HEAD", expected_version=None):
                 continue
             if not member.isfile():
                 raise PackageError("Not a regular file in git: {}".format(member.name))
-            members.append((member.name, tar.extractfile(member).read()))
+            data = tar.extractfile(member).read()
+            if member.name.lower().endswith(TEXT_SUFFIXES):
+                if data.startswith(b"\xef\xbb\xbf"):
+                    data = data[3:]
+                data = data.replace(b"\r\n", b"\n")
+            members.append((member.name, data))
     if not members:
         raise PackageError("git tracks no files under {}/ at {}".format(ADDON_ID, commit_id))
     members.sort(key=lambda item: item[0])

@@ -165,22 +165,14 @@ def _vfs_rename(src, dst):
 
 
 def _vfs_mkdir_atomic(path):
-    """Create a folder that serves as a lock. Returns (created, exclusive).
-
-    Only a Windows UNC path refuses an existing folder at the create itself.
-    xbmcvfs.mkdirs answers True also when the folder already exists (Kodi on
-    SMB and NFS), so there the caller has to confirm the ownership afterwards.
-    """
     unc = _core_win_unc(path)
     if unc is not None:
         try:
             os.mkdir(unc)
-            return True, True
+            return True
         except OSError:
-            return False, True
-    if _vfs_exists(path):
-        return False, False
-    return bool(_vfs_mkdirs(path)), False
+            return False
+    return not _vfs_exists(path) and _vfs_mkdirs(path)
 
 
 def _vfs_listdir(path):
@@ -461,23 +453,6 @@ def read_shared_config(base_path=None):
         raise IOError(tr(32301, exc))
 
 
-CONFIG_LOCK_SETTLE_MS = 500
-
-
-def _config_lock_is_mine(lock_info_path, client_id):
-    """After a pause: does the token in the lock folder name this Kodi?
-
-    The pause gives a second Kodi that created the folder in the same moment
-    the time to write its own token over ours.
-    """
-    xbmc.sleep(CONFIG_LOCK_SETTLE_MS)
-    try:
-        info = _read_vfs_json(lock_info_path) or {}
-    except Exception:
-        info = {}
-    return isinstance(info, dict) and str(info.get("client_id") or "") == str(client_id)
-
-
 def update_shared_config(mutator_func, base_path=None):
     if callable(base_path) and not callable(mutator_func):
         base_path, mutator_func = mutator_func, base_path
@@ -496,8 +471,7 @@ def update_shared_config(mutator_func, base_path=None):
     locked = False
     start = datetime.now(timezone.utc).timestamp()
     while True:
-        created, exclusive = _vfs_mkdir_atomic(lock_dir)
-        if created:
+        if _vfs_mkdir_atomic(lock_dir):
             # Direct (non-rotating) write: rename on SMB can fail and the lock file is disposable.
             try:
                 if _vfs_exists(lock_info_path):
@@ -505,11 +479,6 @@ def update_shared_config(mutator_func, base_path=None):
                 _write_vfs_bytes(lock_info_path, json.dumps({"client_id": my_client_id, "timestamp": datetime.now(timezone.utc).timestamp()}))
             except Exception as exc:
                 log("Nie udalo sie zapisac lock_info.json (kontynuacja z blokada katalogowa): {}".format(exc), xbmc.LOGWARNING)
-            if not exclusive and not _config_lock_is_mine(lock_info_path, my_client_id):
-                # Until 2.5.0 two Kodis on SMB or NFS could both take this lock:
-                # xbmcvfs.mkdirs answers True for a folder that already exists.
-                # The token written last names the owner; this Kodi waits for it.
-                continue
             locked = True
             break
             
@@ -744,73 +713,22 @@ def _validate_addon_zip_package(zip_path, expected_version=None, expected_sha256
             for info in file_infos:
                 name = str(info.filename or "").replace("\\", "/")
                 if name.lower().endswith(".py"):
-                    # The package has to run on the Python of this Kodi. Until
-                    # 2.5.0 a package with a file that does not compile was
-                    # installed, and the add-on could not start afterwards.
+                    # The package has to run on the Python of this Kodi.
                     try:
                         compile(zf.read(info), name, "exec", dont_inherit=True)
-                    except (SyntaxError, ValueError) as exc:
+                    except (SyntaxError, ValueError, TypeError) as exc:
                         raise ValueError(tr(32383, name, exc))
             return version
     except zipfile.BadZipFile as exc:
         raise ValueError(tr(32371, exc))
 
 
-ADDON_UPDATE_BACKUP_SUFFIX = ".__sudosync_backup__"
-
-
-def _addon_update_backup_path():
-    addon_path = xbmcvfs.translatePath(xbmcaddon.Addon(ADDON_ID).getAddonInfo("path"))
-    addons_parent = os.path.dirname(os.path.abspath(str(addon_path).rstrip("/\\")))
-    return os.path.join(addons_parent, ADDON_ID + ADDON_UPDATE_BACKUP_SUFFIX)
-
-
-def _keep_addon_update_backup(backup):
-    """Keep the replaced add-on version until the new one has started (remove_addon_update_backup).
-
-    Without addon.xml Kodi does not take the folder for a second copy of the
-    add-on (CAddonMgr::FindAddons only looks at folders with that file). When
-    the manifest cannot be put aside, the folder is deleted as before.
-    """
-    manifest = os.path.join(backup, "addon.xml")
-    put_aside = os.path.join(backup, "addon.xml.previous")
-    try:
-        if os.path.exists(put_aside):
-            os.remove(put_aside)
-        if os.path.exists(manifest):
-            os.rename(manifest, put_aside)
-    except OSError as exc:
-        log("Cannot keep the previous add-on version in {}: {}".format(backup, exc), xbmc.LOGWARNING)
-        shutil.rmtree(backup, ignore_errors=True)
-
-
-def remove_addon_update_backup():
-    """Delete the add-on version replaced by the last self-update.
-
-    The service calls it once its start has succeeded. A version that fails
-    before that point leaves its predecessor in place, so the user can put it
-    back by hand (README, "Aktualizacja"). Never raises: cleaning up must not keep the service from starting.
-    """
-    try:
-        backup = _addon_update_backup_path()
-        if os.path.basename(backup) != ADDON_ID + ADDON_UPDATE_BACKUP_SUFFIX or not os.path.isdir(backup):
-            return False
-        shutil.rmtree(backup, ignore_errors=True)
-        if os.path.exists(backup):
-            return False
-        log("Usunięto poprzednią wersję dodatku zachowaną po aktualizacji.")
-        return True
-    except Exception as exc:
-        log("Cannot remove the previous add-on version: {}".format(exc), xbmc.LOGWARNING)
-        return False
-
-
 def _extract_and_swap_addon(local_zip, package_version, source_desc, show_dialogs=True):
     addon_path = xbmcvfs.translatePath(xbmcaddon.Addon(ADDON_ID).getAddonInfo("path"))
-    addon_path = os.path.abspath(str(addon_path).rstrip("/\\"))
+    addon_path = os.path.abspath(addon_path.rstrip("/\\"))
     addons_parent = os.path.dirname(addon_path)
     staging = os.path.join(addons_parent, ADDON_ID + ".__sudosync_update__")
-    backup = _addon_update_backup_path()
+    backup = os.path.join(addons_parent, ADDON_ID + ".__sudosync_backup__")
 
     for path in (staging, backup):
         if os.path.isdir(path):
@@ -865,8 +783,7 @@ def _extract_and_swap_addon(local_zip, package_version, source_desc, show_dialog
         except Exception:
             os.rename(backup, addon_path)
             raise
-        # The previous version stays until the new one has started once.
-        _keep_addon_update_backup(backup)
+        shutil.rmtree(backup, ignore_errors=True)
         xbmc.executebuiltin("UpdateLocalAddons")
     except Exception:
         if os.path.isdir(staging):
@@ -875,10 +792,8 @@ def _extract_and_swap_addon(local_zip, package_version, source_desc, show_dialog
             os.rename(backup, addon_path)
         raise
 
-    # min_addon_version in SudoSync.cfg is not raised here. Until 2.5.0 it was
-    # written right after the swap, so every other Kodi was asked to install
-    # the new version before this Kodi had even started it. The new version
-    # raises it at its first start (enforce_network_version_guard).
+    # min_addon_version in SudoSync.cfg is raised by enforce_network_version_guard
+    # when the new version starts, rather than immediately on install.
 
     log("Self-update installed from {} -> {}".format(source_desc, package_version))
     if show_dialogs:
@@ -1187,7 +1102,7 @@ def maybe_check_github_update_daily(now_epoch=None, ask_and_install=True, force=
                 log("GitHub update installation failed: {}".format(exc), xbmc.LOGERROR)
                 xbmcgui.Dialog().ok(
                     tr(32324),
-                    tr(32325, mask_vfs_credentials(exc)),
+                    tr(32325, mask_vfs_credentials(str(exc))),
                 )
         elif target_version:
             def _declined(status):
@@ -1633,30 +1548,36 @@ LOCAL_STATUS_LOCK_SECONDS = 5.0
 
 @contextlib.contextmanager
 def _local_status_locked():
-    """One writer at a time for status.json.
-
-    The service and the settings script run as separate threads of one Kodi
-    and both read the file, change it and write it back. Until 2.5.0 the later
-    write silently dropped what the other had just stored.
-    """
+    """One writer at a time for status.json across service and settings threads."""
     with _LOCAL_STATUS_LOCK:
         handle = None
+        platform_lock = None
+        file_locked = False
         try:
-            from resources.lib.sudosync_v2.local_service_guard import _PlatformFileLock
-            handle = open(os.path.join(_addon_profile_path(), "status.json.lock"), "a+b")
-            platform_lock = _PlatformFileLock()
-            deadline = time.monotonic() + LOCAL_STATUS_LOCK_SECONDS
-            while not platform_lock.acquire(handle):
-                if time.monotonic() >= deadline:
-                    log("status.json is still written elsewhere; continuing without the file lock.", xbmc.LOGWARNING)
-                    break
-                time.sleep(0.05)
+            profile_dir = _addon_profile_path()
+            if profile_dir and os.path.isdir(profile_dir):
+                from resources.lib.sudosync_v2.local_service_guard import _PlatformFileLock
+                handle = open(os.path.join(profile_dir, "status.json.lock"), "a+b")
+                platform_lock = _PlatformFileLock()
+                deadline = time.monotonic() + LOCAL_STATUS_LOCK_SECONDS
+                while True:
+                    if platform_lock.acquire(handle):
+                        file_locked = True
+                        break
+                    if time.monotonic() >= deadline:
+                        log("status.json is still written elsewhere; continuing without the file lock.", xbmc.LOGWARNING)
+                        break
+                    time.sleep(0.05)
         except Exception as exc:
-            # No file lock possible (e.g. a profile that cannot be written): the lock of this process still holds.
             log("Cannot lock status.json: {}".format(exc), xbmc.LOGDEBUG)
         try:
             yield
         finally:
+            if file_locked and platform_lock is not None and handle is not None:
+                try:
+                    platform_lock.release(handle)
+                except Exception:
+                    pass
             if handle is not None:
                 try:
                     handle.close()
@@ -2037,20 +1958,7 @@ def _bytes_of(raw):
     return raw.encode("utf-8") if isinstance(raw, str) else bytes(raw or b"")
 
 
-def rollback_sudosync_ids(manifest_path=None):
-    # A rollback renames .nfo files like an assignment does, so it takes the
-    # same lock and never overlaps an assignment running here or in another Kodi.
-    if not _acquire_assign_ids_lock():
-        raise RuntimeError(tr(32142))
-    try:
-        return _rollback_sudosync_ids_locked(manifest_path)
-    finally:
-        _release_assign_ids_lock()
-
-
-def _rollback_sudosync_ids_locked(manifest_path=None):
-    if not manifest_path:
-        manifest_path = os.path.join(_addon_profile_path(), "assign_ids_manifest.json")
+def _validate_rollback_manifest(manifest_path):
     if not xbmcvfs.exists(manifest_path):
         raise RuntimeError(tr(32367, manifest_path))
     manifest = _read_local_json(manifest_path)
@@ -2058,6 +1966,26 @@ def _rollback_sudosync_ids_locked(manifest_path=None):
         raise RuntimeError(tr(32339, manifest_path))
     if manifest.get("id_scheme") != ID_SCHEME:
         raise RuntimeError(tr(32340, manifest_path))
+    return manifest
+
+
+def rollback_sudosync_ids(manifest_path=None):
+    if not manifest_path:
+        manifest_path = os.path.join(_addon_profile_path(), "assign_ids_manifest.json")
+    # Validate manifest before taking the lock so missing/legacy manifests fail immediately.
+    _validate_rollback_manifest(manifest_path)
+    # A rollback renames .nfo files like an assignment does, so it takes the
+    # same lock and never overlaps an assignment running here or in another Kodi.
+    if not _acquire_assign_ids_lock():
+        raise RuntimeError(tr(32142))
+    try:
+        manifest = _validate_rollback_manifest(manifest_path)
+        return _rollback_sudosync_ids_locked(manifest_path, manifest)
+    finally:
+        _release_assign_ids_lock()
+
+
+def _rollback_sudosync_ids_locked(manifest_path, manifest):
 
     rollbacks = 0
     restored = 0
@@ -3005,9 +2933,16 @@ def _acquire_assign_ids_lock(base_path=None, auto_mode=False, s=None):
 
     # A lock file that does not belong to a running assignment was left by an
     # interrupted one. Remove it whatever it says (unlocked, damaged, older
-    # than 1800 s or written by a Kodi that no longer runs): a file that stays
-    # here would make every later os.O_EXCL attempt fail.
+    # than 1800 s or written by a Kodi that no longer runs) so future os.O_EXCL
+    # calls can succeed. If a brand-new file cannot be parsed yet, re-check briefly.
     local_data = _read_local_json(local_path)
+    if local_data is None and os.path.exists(local_path):
+        try:
+            if (time.time() - os.path.getmtime(local_path)) < 2.0:
+                time.sleep(0.05)
+                local_data = _read_local_json(local_path)
+        except OSError:
+            pass
     if _local_assign_lock_is_live(local_data, now):
         return False
     if local_data is not None or os.path.exists(local_path):
@@ -3404,9 +3339,7 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                     manifest["modified"].append(record)
                     if not _write_manifest():
                         manifest["modified"].remove(record)
-                        _report_error(best_path, IOError(
-                            "Cannot save the assignment report {}; the file was left unchanged.".format(
-                                ASSIGN_IDS_MANIFEST_NAME)))
+                        _report_error(best_path, IOError(tr(32354, ASSIGN_IDS_MANIFEST_NAME)))
                         return False, False
 
                     _write_vfs_bytes(new_path, new_raw)
@@ -3471,9 +3404,7 @@ def assign_sudosync_ids(show_notification=True, auto_mode=False, collected_items
                 manifest["modified"].append(record)
                 if not _write_manifest():
                     manifest["modified"].remove(record)
-                    _report_error(best_path, IOError(
-                        "Cannot save the assignment report {}; the file was not created.".format(
-                            ASSIGN_IDS_MANIFEST_NAME)))
+                    _report_error(best_path, IOError(tr(32354, ASSIGN_IDS_MANIFEST_NAME)))
                     return False, False
                 try:
                     _write_vfs_bytes(best_path, xml_content)

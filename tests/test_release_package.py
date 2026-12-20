@@ -90,7 +90,8 @@ class PackageFromCommitTests(unittest.TestCase):
     def test_sidecar_names_the_package_and_its_digest(self):
         with open(self.built["path"] + ".sha256", "rb") as handle:
             sidecar = handle.read().decode("ascii")
-        digest = hashlib.sha256(open(self.built["path"], "rb").read()).hexdigest()
+        with open(self.built["path"], "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
         self.assertEqual(sidecar, "{}  {}\n".format(digest, os.path.basename(self.built["path"])))
 
     def test_file_time_is_the_commit_time(self):
@@ -116,10 +117,18 @@ class PackageFromCommitTests(unittest.TestCase):
             sys.path.remove(os.path.join(REPO_ROOT, "service.sudosync"))
 
     def test_declared_version_is_the_same_everywhere(self):
-        version = self.built["version"]
+        # Working-tree files must agree with each other before committing/tagging.
+        with open(os.path.join(REPO_ROOT, "service.sudosync", "addon.xml"), "rb") as handle:
+            tree_version = self.tool.addon_version(handle.read())
         for name in ("README.md", "README.pl.md"):
             with io.open(os.path.join(REPO_ROOT, name), encoding="utf-8") as handle:
-                self.assertIn("KodiBridge by Sudoizm " + version, handle.read(2000), name)
+                self.assertIn("KodiBridge by Sudoizm " + tree_version, handle.read(2000), name)
+        with io.open(os.path.join(REPO_ROOT, "service.sudosync", "CHANGELOG.md"), encoding="utf-8") as handle:
+            tree_changelog = handle.read(256)
+        self.assertEqual(tree_changelog.splitlines()[0], "KodiBridge by Sudoizm " + tree_version)
+
+        # The archive built from HEAD must also have matching addon.xml and CHANGELOG.md.
+        version = self.built["version"]
         with zipfile.ZipFile(self.built["path"]) as archive:
             changelog = archive.read("service.sudosync/CHANGELOG.md").decode("utf-8")
         self.assertEqual(changelog.splitlines()[0], "KodiBridge by Sudoizm " + version)
@@ -156,7 +165,7 @@ class PackageRulesTests(unittest.TestCase):
         with self.assertRaisesRegex(self.tool.PackageError, "Outside"):
             self.tool.verify_package(path)
 
-        # CRLF line endings (the 2.4.10 package was built from a Windows checkout).
+        # CRLF line endings.
         path = self._package({"service.sudosync/resources/lib/a.py": b"x = 1\r\n"})
         with self.assertRaisesRegex(self.tool.PackageError, "line endings"):
             self.tool.verify_package(path)

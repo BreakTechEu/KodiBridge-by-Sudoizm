@@ -357,7 +357,7 @@ class SharedConfigAndLeaseFailClosedTests(unittest.TestCase):
         with patch.object(sudosync_core, "addon_settings", return_value={"base_path": "smb://nas/.KodiBridge/"}), \
                 patch.object(sudosync_core, "ensure_remote_layout"), \
                 patch.object(sudosync_core, "get_or_create_client_id", return_value=CLIENT_A), \
-                patch.object(sudosync_core, "_vfs_mkdir_atomic", return_value=(True, True)), \
+                patch.object(sudosync_core, "_vfs_mkdir_atomic", return_value=True), \
                 patch.object(sudosync_core, "_vfs_exists", return_value=True), \
                 patch.object(sudosync_core, "_vfs_delete"), \
                 patch.object(sudosync_core, "_vfs_rmdir"), \

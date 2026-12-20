@@ -265,6 +265,13 @@ def _match_identity(by_alias, media_type, identity):
     return next(iter(candidates.values()))
 
 
+def _valid_version(version):
+    return (isinstance(version, dict) and set(version) == {"lc", "seq", "client_id"}
+            and type(version.get("lc")) is int and version["lc"] >= 0
+            and type(version.get("seq")) is int and version["seq"] >= 0
+            and isinstance(version.get("client_id"), str))
+
+
 def adopt_recovered_versions(snapshot, applied):
     """Give fields written by a recovered transaction the versions of their sources.
 
@@ -300,13 +307,6 @@ def adopt_recovered_versions(snapshot, applied):
                 record["versions"][field] = deepcopy(version)
                 changed += 1
     return changed
-
-
-def _valid_version(version):
-    return (isinstance(version, dict) and set(version) == {"lc", "seq", "client_id"}
-            and type(version.get("lc")) is int and version["lc"] >= 0
-            and type(version.get("seq")) is int and version["seq"] >= 0
-            and isinstance(version.get("client_id"), str))
 
 
 def apply_plan_to_snapshot(snapshot, plan, max_records=100000):

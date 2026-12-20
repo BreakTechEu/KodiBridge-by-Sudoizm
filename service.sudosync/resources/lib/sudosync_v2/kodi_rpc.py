@@ -167,8 +167,7 @@ def _kodi_identifiers(record, media_type):
     """Identifiers of a Kodi record before its .nfo is read.
 
     ``uniqueid`` is the source and ``imdbnumber`` completes it. When the two
-    disagree (a changed scraper left the old number), ``uniqueid`` wins. Until
-    2.5.0 such a record stopped the snapshot of the whole library.
+    disagree (a changed scraper left the old number), ``uniqueid`` wins.
     """
     kodi_ids = internal_ids_from_external(record.get("uniqueid"))
     if record.get("imdbnumber"):

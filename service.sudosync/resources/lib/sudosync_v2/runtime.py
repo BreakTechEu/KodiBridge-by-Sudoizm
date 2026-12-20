@@ -244,8 +244,7 @@ class V2RuntimeComponents(object):
                         or previous.get("episodes") != candidate.get("episodes")
                         or previous.get("client") != candidate.get("client")):
                     published_path = self.catalog.publish(candidate)
-                    # The published snapshot versions the recovered writes as their sources did.
-                    self._recovered_published()
+                self._recovered_published()
             return {
                 "status": "no_changes",
                 "recovery": startup.get("recovery"),
@@ -269,7 +268,7 @@ class V2RuntimeComponents(object):
                         or previous.get("episodes") != candidate.get("episodes")
                         or previous.get("client") != candidate.get("client")):
                     published_path = self.catalog.publish(candidate)
-                    self._recovered_published()
+                self._recovered_published()
             return {
                 "status": "deferred",
                 "reason": tx_result.get("reason", "deferred"),
@@ -417,10 +416,8 @@ class V2RuntimeComponents(object):
             raise V2RuntimeError("sync_engine is required for publish_local_snapshot")
         client_id = self.client_id or self.service_runtime._client_id
         if self._own_session_pending(client_id):
-            # Until 2.5.0 the writes of the unfinished transaction were published
-            # here as fresh local edits, with a clock newer than their sources,
-            # before recovery could version them. The next regular cycle
-            # recovers the transaction and publishes them correctly.
+            # Writes of the unfinished transaction must not be published as
+            # fresh local edits with a newer clock before recovery versions them.
             return {
                 "status": "deferred",
                 "reason": "recovery_pending",
@@ -453,7 +450,7 @@ class V2RuntimeComponents(object):
                 or previous.get("episodes") != candidate.get("episodes")
                 or previous.get("client") != candidate.get("client")):
             published_path = self.catalog.publish(candidate)
-            self._recovered_published()
+        self._recovered_published()
         return {
             "status": "published" if published_path else "unchanged",
             "snapshot": candidate,
@@ -628,14 +625,11 @@ def build_v2_runtime(kodi, shared_backend, shared_base_path, lock_factory,
         shared_backend, lock_factory, max_bytes=document_limit_bytes(max_records),
     )
     catalog = SnapshotCatalog(repository, shared_backend, base_path, max_records=max_records)
+    transaction_store = TransactionStore(repository, base_path, max_records=max_records)
     coordinator = SharedOperationCoordinator(
         shared_backend,
         lock_factory,
         base_path + "/transactions/active-operation.json",
-    )
-    transaction_store = TransactionStore(
-        repository, base_path, max_records=max_records, backend=shared_backend,
-        active_session_id=coordinator.active_session_id,
     )
     recovery = RecoveryRunner(
         kodi,

@@ -12,9 +12,8 @@ journal. It never steals another client's session and never uses marker age.
 """
 from __future__ import absolute_import
 
-import threading
-
 from copy import deepcopy
+import threading
 
 from .transaction import TransactionError, _field_matches
 from .identity import identity_matches_kodi_item, is_valid_serialized_identity
@@ -53,8 +52,9 @@ class RecoveredWrites(object):
     The next snapshot built after the recovery gives them the versions of
     their sources (``planning.adopt_recovered_versions``). Without that they
     would look like fresh local edits with a clock newer than their source,
-    and until 2.5.0 they could so undo a change made on another Kodi between
-    the interruption and the recovery. Kept until such a snapshot is published.
+    and could undo a change made on another Kodi between the interruption
+    and the recovery. Kept until such a snapshot is published or confirmed
+    unchanged.
     """
 
     def __init__(self):

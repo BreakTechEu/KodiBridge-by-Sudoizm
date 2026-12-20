@@ -18,7 +18,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import resources.lib.sudosync_bootstrap as bootstrap
 import resources.lib.sudosync_core as core
-from resources.lib.sudosync_i18n import tr
 
 
 class TestSentinelPathRemoval(unittest.TestCase):
@@ -439,17 +438,12 @@ class TestGitHubUpdateAndNetworkVersionGuard(unittest.TestCase):
                 patch.object(sudosync_service, "_initial_snapshot_and_analyse"), \
                 patch.object(sudosync_service.time, "time", side_effect=[1000.0, 1070.0]), \
                 patch("resources.lib.sudosync_bootstrap.refresh_network_active_kodi_lease", return_value=False) as mock_refresh, \
-                patch("resources.lib.sudosync_bootstrap.find_active_peer_kodi", return_value=("client-Peer", "Sypialnia")), \
-                patch("resources.lib.sudosync_bootstrap.acquire_network_active_kodi_lease") as mock_acquire, \
                 patch.object(sudosync_service.xbmcgui, "Dialog", return_value=dialog_mock), \
                 patch("resources.lib.sudosync_bootstrap.release_network_active_kodi_lease") as mock_release:
             sudosync_service._run_service()
 
         mock_refresh.assert_called_once()
-        # Another Kodi holds the lease: the service stops and says so; it does not take the lease.
-        mock_acquire.assert_not_called()
         dialog_mock.notification.assert_called_once()
-        self.assertEqual(dialog_mock.notification.call_args[0][1], tr(32216))
         mock_release.assert_called_once()
 
     def test_service_stops_before_any_sync_when_bootstrap_version_guard_blocks(self):
