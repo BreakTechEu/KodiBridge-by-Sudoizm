@@ -1,22 +1,15 @@
-KodiBridge by Sudoizm 2.5.0
+KodiBridge by Sudoizm 2.5.1
 ===========================
 
-Poprawki po audycie kodu:
+Poprawki na bazie 2.4.10 (po audycie wydania 2.5.0 i wycofaniu wadliwych zmian):
 
-- Duże biblioteki: limit jednego pliku JSON na NAS-ie zależy od liczby pozycji (4 KiB na pozycję, co najmniej 8 MiB). Dotąd był stały 8 MiB, więc powyżej około 8 900 filmów i odcinków snapshot nie dawał się opublikować ani zapisać jako kopia przed synchronizacją.
-- Mniejszy ruch na NAS-ie przy dużych synchronizacjach: dziennik transakcji powyżej 64 pozycji nie jest przepisywany w całości po każdej pozycji (przy 300 pozycjach było to 148 MiB zapisu i 442 MiB odczytu), tylko gdy zmienia się stan którejś z nich, a postęp pojedynczych pozycji trafia do małych plików obok dziennika. Zgubiony plik postępu oznacza jedynie ponowne sprawdzenie tych pozycji w Kodi.
-- Pliki starych transakcji (kopie i dzienniki) są usuwane z folderu `.KodiBridge/transactions` po 7 dniach. Dotąd zostawały na zawsze, a każda synchronizacja ze zmianami zostawiała kopię całego snapshotu.
-- Awaria folderu współdzielonego: gdy odświeżanie dzierżawy nie udaje się dłużej niż TTL, usługa nie kończy się do restartu Kodi, tylko pokazuje jedno powiadomienie, co 30 s sprawdza folder i po jego powrocie sama odzyskuje dzierżawę i wraca do synchronizacji. Dotąd kończyła się po trzech minutach.
-- Dzierżawa aktywnego Kodi: podczas pracy liczy się właściciel zapisany w dzierżawie, a nie jej wiek, więc rozjechane zegary urządzeń nie oddają jej drugiemu Kodi. W czasie długich kroków (duża transakcja, okno postępu, publikacja snapshotu) dzierżawę odświeża wątek w tle, a jej utrata przerywa cykl bez okna błędu.
-- Odzyskanie przerwanej transakcji: wartości zapisane z innych Kodi zachowują ich wersje, więc nie są ogłaszane jako zmiana z tego Kodi i nie cofają nowszych zmian z innych urządzeń. Publikacja w trakcie odtwarzania czeka, dopóki własna transakcja nie zostanie odzyskana.
-- Jeden film albo odcinek o różnych numerach IMDb w `uniqueid` i w `imdbnumber` (np. po zmianie scrapera) nie zatrzymuje już całej biblioteki: wygrywa `uniqueid`. Błąd nieczytelnej pozycji podaje jej typ, Kodi ID i tytuł.
-- Odczyt biblioteki, w trakcie którego Kodi zwróci ten sam rekord drugi raz, nie trafia do snapshotu: cykl jest przekładany i biblioteka jest czytana ponownie, tak jak gdy zmieni się w trakcie czytania.
-- Nadawanie KodiBridge ID: wpis do wycofania jest zapisywany przed zmianą pliku `.nfo`, a istniejący `.nfo.bak` nie jest nadpisywany (nowa kopia dostaje datę w nazwie). Wycofywanie trzyma tę samą blokadę co nadawanie, a uszkodzony albo pozostały po zerwaniu plik `assign_ids.lock` nie blokuje już nadawania.
-- Aktualizator: każdy plik `.py` z paczki jest sprawdzany w Pythonie tego Kodi przed instalacją, poprzednia wersja dodatku zostaje na dysku do pierwszego startu nowej, a `min_addon_version` jest podnoszony przy pierwszym starcie nowej wersji, a nie w chwili instalacji.
-- Blokada `system/config.json` na SMB i NFS: dwa Kodi nie mogą już jednocześnie uznać jej za swoją. `status.json` jest zapisywany pod blokadą, więc usługa i skrypt ustawień nie nadpisują swoich zapisów.
-- Okna błędów aktualizatora i testu zapisu nie pokazują już danych logowania ze ścieżki udziału.
-- Usunięto przełącznik „Pokazuj powiadomienia o danych odebranych z innego Kodi”, który nic nie robił od 2.2.0 (wtedy zniknęło opisywane przez niego powiadomienie), oraz kod licznika ID z czasów silnika 1.x, od 2.4.10 bez żadnego wywołania.
-- Pakiet wydania buduje `tools/build_release_zip.py` z commita git, a test pakietu pilnuje układu paczki w CI. Pliki tekstowe w paczce mają końce linii LF (w 2.4.10 były CRLF, bo paczkę zbudowano z katalogu roboczego Windows).
+- Duże biblioteki: limit rozmiaru dokumentu JSON na NAS skaluje się z liczbą rekordów (4 KiB na pozycję, minimum 8 MiB, maksimum 64 MiB), dzięki czemu biblioteki powyżej ~8 900 pozycji mogą bezpiecznie publikować snapshoty i zapisywać kopie przed transakcją.
+- Odzyskiwanie po awarii: zapisy wykonane w odzyskanej transakcji zachowują wersje źródłowe (`target_versions`), dzięki czemu nie są traktowane jako nowe lokalne edycje i nie cofają nowszych zmian z innych Kodi; publikacja snapshotu w trakcie odtwarzania jest odraczana do zakończenia własnego odzyskiwania, a stan odzyskanych zapisów jest czyszczony także wtedy, gdy snapshot na NAS jest już zgodny.
+- Odporniejsze czytanie biblioteki: niezgodne numery IMDb w `uniqueid` i `imdbnumber` (np. po zmianie scrapera) nie zatrzymują całej biblioteki (wygrywa `uniqueid`), komunikaty błędów `SnapshotBuildError` podają typ, Kodi ID i tytuł pozycji (bez ścieżek z danymi logowania) z zachowaniem kodu przyczyny, a zduplikowane ID rekordów podczas stronicowania JSON-RPC są odrzucane (`LibraryChangedError`).
+- Nadawanie i wycofywanie KodiBridge ID: wpis wycofania (`state: pending`) jest zapisywany przed modyfikacją lub utworzeniem pliku `.nfo`, istniejące `.nfo.bak` nie są nadpisywane (nowe kopie otrzymują nazwę `.assign-<data>.bak`), wycofywanie korzysta z blokady `assign_ids.lock`, a uszkodzony lub osierocony lokalny plik `assign_ids.lock` nie blokuje kolejnych uruchomień.
+- Aktualizator i status: walidator paczek ZIP sprawdza składnię każdego pliku `.py` w Pythonie tego Kodi przed instalacją, `min_addon_version` w `SudoSync.cfg` jest podnoszony dopiero przy pierwszym starcie nowej wersji, zapisy do lokalnego `status.json` są serializowane blokadą plikową, a okna błędów maskują dane logowania ze ścieżek udziału.
+- Porządki i budowanie wydań: usunięto nieaktywny od 2.2.0 przełącznik powiadomień oraz martwy kod licznika ID z silnika 1.x; dodano deterministyczne budowanie paczki ZIP z commita git (`tools/build_release_zip.py`) z normalizacją końców linii do LF.
+- Wycofano wadliwe mechanizmy z wersji 2.5.0 (dzielone pliki postępu dziennika, automatyczne usuwanie starych transakcji, wątek tła dzierżawy z pętlą zawieszenia, pozostawianie katalogu kopii aktualizacji w folderze dodatków oraz 500 ms blokadę konfiguracji).
 
 KodiBridge by Sudoizm 2.4.10
 ============================
